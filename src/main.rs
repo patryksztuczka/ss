@@ -45,6 +45,8 @@ mod thumbnail;
 #[cfg(target_os = "macos")]
 mod tray;
 #[cfg(target_os = "macos")]
+mod window_list;
+#[cfg(target_os = "macos")]
 mod windows;
 
 use std::fs;
@@ -153,6 +155,13 @@ enum DebugCommand {
     CaptureScreen,
     /// List displays in top-left global points.
     Displays,
+    /// List capturable windows front to back, the focused one and the one
+    /// under the pointer.
+    Windows {
+        /// Also list rejected windows (minimised, menu bar, too small…) with the reason.
+        #[arg(long)]
+        all: bool,
+    },
     /// Composite a PNG with the editor style from settings (or defaults):
     /// prints the edge colour and writes the export.
     Compose {
@@ -273,6 +282,7 @@ fn main() -> Result<()> {
                 }
                 DebugCommand::CaptureScreen => debug::capture_screen(),
                 DebugCommand::Displays => debug::displays(),
+                DebugCommand::Windows { all } => debug::windows(all),
                 DebugCommand::Ocr { png, compare } => debug::ocr(&png, compare.as_deref()),
                 DebugCommand::RecordScreen { seconds, out } => debug::record_screen(seconds, &out),
                 DebugCommand::Poster { movie, out } => debug::poster(&movie, &out),
