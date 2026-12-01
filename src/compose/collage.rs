@@ -113,7 +113,6 @@ impl Preset {
     }
 
     /// The presets for `count` sources, in picker order.
-    #[allow(dead_code, reason = "used by the editor's collage mode (#14)")]
     pub fn for_count(count: usize) -> impl Iterator<Item = Self> {
         Self::ALL
             .into_iter()
@@ -136,6 +135,33 @@ impl Preset {
             }
         }
         ratios
+    }
+
+    /// The cells as fractions (x, y, width, height) of a unit box split
+    /// evenly with no gaps, in cell order: the shape of a layout picker tile.
+    pub fn diagram(self) -> Vec<[f64; 4]> {
+        fn place(node: &Node, area: [f64; 4], cells: &mut [[f64; 4]]) {
+            let (axis, children) = match node {
+                Node::Cell(index) => {
+                    cells[*index] = area;
+                    return;
+                }
+                Node::Split { axis, children, .. } => (axis, children),
+            };
+            let share = 1.0 / children.len() as f64;
+            for (position, child) in children.iter().enumerate() {
+                let offset = position as f64 * share;
+                let [x, y, width, height] = area;
+                let child_area = match axis {
+                    Axis::X => [x + offset * width, y, share * width, height],
+                    Axis::Y => [x, y + offset * height, width, share * height],
+                };
+                place(child, child_area, cells);
+            }
+        }
+        let mut cells = vec![[0.0; 4]; self.count()];
+        place(&self.tree(), [0.0, 0.0, 1.0, 1.0], &mut cells);
+        cells
     }
 
     /// Ratio indexes that position boundaries of the same split, in order.
@@ -242,7 +268,6 @@ impl Collage {
     }
 
     /// Moves one boundary, kept at least `MIN_SHARE` from its neighbours.
-    #[allow(dead_code, reason = "used by the editor's collage mode (#14)")]
     pub fn set_ratio(&mut self, boundary: usize, value: f64) {
         self.ratios = self.normalized_ratios();
         let Some(group) = self
@@ -342,7 +367,6 @@ pub fn crop(source_width: u32, source_height: u32, width: f64, height: f64, focu
 /// The focus after dragging a cell's picture by (`dx`, `dy`) output pixels:
 /// the picture follows the pointer. An axis the crop does not cut keeps its
 /// focus.
-#[allow(dead_code, reason = "used by the editor's collage mode (#14)")]
 pub fn pan_focus(
     source_width: u32,
     source_height: u32,
@@ -406,7 +430,6 @@ pub struct Gap {
 impl Gap {
     /// The ratio that puts this gap's centre at `pointer` (an x for `X`
     /// gaps, a y for `Y` gaps). Unclamped: pass it to `Collage::set_ratio`.
-    #[allow(dead_code, reason = "used by the editor's collage mode (#14)")]
     pub fn ratio_at(&self, pointer: f64) -> f64 {
         let position = pointer
             - self.track_start as f64
@@ -433,7 +456,6 @@ pub struct CollageLayout {
     card_base: f64,
 }
 
-#[allow(dead_code, reason = "used by the editor's collage mode (#14)")]
 fn contains(area: Box, x: f64, y: f64) -> bool {
     x >= area.x as f64
         && x < (area.x + area.width) as f64
@@ -441,7 +463,6 @@ fn contains(area: Box, x: f64, y: f64) -> bool {
         && y < (area.y + area.height) as f64
 }
 
-#[allow(dead_code, reason = "used by the editor's collage mode (#14)")]
 impl CollageLayout {
     /// The cell whose card contains the point.
     pub fn cell_at(&self, x: f64, y: f64) -> Option<usize> {
@@ -811,7 +832,6 @@ pub fn export_png(
 }
 
 /// The on-screen raster, unpremultiplied for GPUI.
-#[allow(dead_code, reason = "used by the editor's collage mode (#14)")]
 pub fn render_preview(
     sources: &[&Source],
     collage: &Collage,
@@ -857,6 +877,24 @@ mod tests {
             assert_eq!(preset.even_ratios().len(), preset.boundaries());
         }
         assert_eq!(Preset::from_id("3x3"), None);
+    }
+
+    #[test]
+    fn diagrams_tile_the_unit_box() {
+        assert_eq!(
+            Preset::LargeRight.diagram(),
+            [
+                [0.5, 0.0, 0.5, 1.0],
+                [0.0, 0.0, 0.5, 0.5],
+                [0.0, 0.5, 0.5, 0.5]
+            ]
+        );
+        for preset in Preset::ALL {
+            let cells = preset.diagram();
+            assert_eq!(cells.len(), preset.count());
+            let area: f64 = cells.iter().map(|[_, _, w, h]| w * h).sum();
+            assert!((area - 1.0).abs() < 1e-9, "{preset:?}");
+        }
     }
 
     #[test]

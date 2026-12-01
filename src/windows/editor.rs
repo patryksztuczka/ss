@@ -1,8 +1,10 @@
 //! The editor (port of `renderer/src/windows/Editor.tsx` and `openEditor`
 //! in `Windows.ts`): a rail of recent captures, a stage with the composition
 //! and its OCR text layer, a 300 pt sidebar of style controls, export, and
-//! keyboard shortcuts.
+//! keyboard shortcuts. ⌘-clicking captures in the rail turns the stage into
+//! a collage of 2–4 of them (`collage` holds its rules).
 
+mod collage;
 mod rail;
 
 use std::collections::HashMap;
@@ -14,23 +16,24 @@ use std::time::Duration;
 #[cfg(test)]
 use gpui::Entity;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, AsyncApp, Bounds, Context, Div,
-    FocusHandle, Focusable, FontWeight, Global, ImageSource, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage,
-    SharedString, Task, WeakEntity, Window, WindowBounds, WindowHandle, div, img, point,
-    prelude::*, px, rgb, size,
+    Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Bounds,
+    Context, CursorStyle, Div, FocusHandle, Focusable, FontWeight, Global, ImageSource,
+    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, RenderImage, SharedString, Task, WeakEntity, Window,
+    WindowBounds, WindowHandle, div, img, point, prelude::*, px, rgb, size,
 };
 use image::RgbaImage;
 
 use crate::app::CloseWindow;
 use crate::backgrounds::{self, BACKGROUNDS};
 use crate::capture_store::{Capture, CaptureKind};
-use crate::compose::{self, Layout, Source};
+use crate::compose::collage::{Collage, CollageLayout};
+use crate::compose::{self, Source};
 use crate::desktop_ui::{
     ACCENT, ButtonVariant, CANVAS, INK, INK_SOFT, MUTED, PANEL, RADIUS_SWATCH, RISE_IN,
-    SECTION_GAP, SliderTrack, TEXT_2XS, TEXT_BASE, TEXT_SM, TEXT_XS, TRAFFIC_LIGHT_INSET,
-    accent_soft, alpha, button, ease_out_soft, kbd, line, mix_color, section, segmented, slider,
-    titlebar_toggle, toast, window_frame, window_options,
+    SECTION_GAP, SliderTrack, TEXT_2XS, TEXT_BASE, TEXT_SM, TEXT_XS, TRAFFIC_LIGHT_INSET, WHITE,
+    accent_soft, alpha, button, ease_out_soft, kbd, layout_tile, line, mix_color, section,
+    segmented, slider, thumbnail_ring, titlebar_toggle, toast, window_frame, window_options,
 };
 use crate::ocr::TextLayout;
 use crate::settings::{AspectRatio, BackgroundId, EditorStyle};
@@ -48,6 +51,8 @@ const SWATCH_PIXELS: u32 = 96;
 /// The rail toggle sits 12 pt right of the rail, or of the traffic lights.
 const TOGGLE_GAP: f32 = 12.0;
 const TRAFFIC_LIGHTS_WIDTH: f32 = 60.0;
+/// How far from a collage gap, in points, a press still grabs it.
+const GAP_SLACK: f32 = 6.0;
 
 const RATIOS: [(AspectRatio, &str); 5] = [
     (AspectRatio::Auto, "Auto"),
@@ -71,6 +76,8 @@ pub trait EditorHost {
     /// Opens a recording from the rail, as the preview card does.
     fn reveal(&self, path: &Path);
     fn save_rail(&self, shown: bool, cx: &mut App);
+    /// Keeps a copied or saved collage in the history as a new capture.
+    fn add_capture(&self, png: Vec<u8>, cx: &mut App);
 }
 
 /// Where the screenshot comes from.
@@ -88,6 +95,42 @@ enum Content {
     Ready { source: Arc<Source>, inset: [u8; 3] },
 }
 
+/// A collage capture's image.
+enum Member {
+    /// Holds the decode, which stops if the capture leaves.
+    Loading {
+        _task: Task<()>,
+    },
+    Failed,
+    Ready {
+        source: Arc<Source>,
+        inset: [u8; 3],
+    },
+}
+
+/// A full-resolution PNG on its way; `collage` is set for a collage.
+struct Export {
+    task: Task<color_eyre::Result<Vec<u8>>>,
+    collage: Option<RasterKey>,
+}
+
+/// What a collage renders and exports from, in cell order.
+#[derive(Clone)]
+struct CollageParts {
+    sources: Vec<Arc<Source>>,
+    insets: Vec<[u8; 3]>,
+    sizes: Vec<(u32, u32)>,
+    collage: Collage,
+}
+
+impl CollageParts {
+    fn layout(&self, style: &EditorStyle) -> Option<CollageLayout> {
+        compose::collage::layout(&self.collage, style, &self.sizes)
+            .inspect_err(|error| tracing::error!(%error, "could not lay out the collage"))
+            .ok()
+    }
+}
+
 enum Ocr {
     Loading,
     Failed,
@@ -103,6 +146,8 @@ struct RasterKey {
     /// Raster scale in thousandths, so float noise doesn't re-render.
     scale: u32,
     checker: u32,
+    /// A collage: its captures in cell order and its arrangement.
+    collage: Option<(Vec<String>, Collage)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,10 +156,18 @@ enum SliderKind {
     Inset,
     Radius,
     Shadow,
+    /// The collage gap.
+    Gap,
 }
 
 impl SliderKind {
-    const ALL: [Self; 4] = [Self::Padding, Self::Inset, Self::Radius, Self::Shadow];
+    const ALL: [Self; 5] = [
+        Self::Padding,
+        Self::Inset,
+        Self::Radius,
+        Self::Shadow,
+        Self::Gap,
+    ];
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|kind| *kind == self).unwrap_or(0)
@@ -225,19 +278,30 @@ fn editor_frame(work_area: crate::displays::Rect) -> crate::displays::Rect {
     )
 }
 
-/// `displayScale = max(0.01, min((sw − 112)/lw, (sh − 112)/lh, 1))`.
-fn display_scale(stage: gpui::Size<Pixels>, layout: &Layout) -> f32 {
-    let width = (f32::from(stage.width) - STAGE_GUTTER * 2.0) / layout.width as f32;
-    let height = (f32::from(stage.height) - STAGE_GUTTER * 2.0) / layout.height as f32;
+/// `displayScale = max(0.01, min((sw − 112)/lw, (sh − 112)/lh, 1))` for a
+/// composition `width` × `height` pixels.
+fn display_scale(stage: gpui::Size<Pixels>, width: i64, height: i64) -> f32 {
+    let width = (f32::from(stage.width) - STAGE_GUTTER * 2.0) / width.max(1) as f32;
+    let height = (f32::from(stage.height) - STAGE_GUTTER * 2.0) / height.max(1) as f32;
     width.min(height).clamp(0.01, 1.0)
 }
 
 pub struct EditorWindow {
     focus: FocusHandle,
+    handle: AnyWindowHandle,
     host: Rc<dyn EditorHost>,
-    /// The captures this window shows: one today; collage mode (#14) will
-    /// allow several.
-    open: Vec<String>,
+    /// The captures this window shows: one, or a collage.
+    picks: collage::Picks,
+    /// Collage images by capture id; the single image lives in `content`.
+    members: HashMap<String, Member>,
+    /// The arrangement, once every member has loaded.
+    collage: Option<Collage>,
+    /// The gap slider, kept while captures come and go.
+    gap: f64,
+    drag: Option<collage::Drag>,
+    /// The last collage added to the history, so copying it again doesn't
+    /// add it twice.
+    kept: Option<RasterKey>,
     rail: bool,
     history: Vec<Capture>,
     thumbs: HashMap<String, rail::Thumb>,
@@ -248,14 +312,16 @@ pub struct EditorWindow {
     selection: Option<Selection>,
     press: Option<TextPress>,
     raster: Option<Arc<RenderImage>>,
+    /// The raster on screen or being rendered; one render runs at a time.
     requested: Option<RasterKey>,
+    rendering: bool,
     render: Option<Task<()>>,
     toast: Option<(usize, SharedString)>,
     toasts: usize,
     toast_timer: Option<Task<()>>,
     persist: Option<Task<()>>,
     slider: Option<SliderKind>,
-    tracks: [SliderTrack; 4],
+    tracks: [SliderTrack; 5],
     swatches: HashMap<(BackgroundId, [u8; 3]), Arc<RenderImage>>,
     colors: Option<Task<()>>,
     geometry: Geometry,
@@ -279,8 +345,14 @@ impl EditorWindow {
         let history = host.history(cx);
         let mut this = Self {
             focus,
+            handle: window.window_handle(),
             host,
-            open: Vec::new(),
+            picks: collage::Picks::single(id.clone()),
+            members: HashMap::new(),
+            collage: None,
+            gap: compose::collage::DEFAULT_GAP,
+            drag: None,
+            kept: None,
             rail: settings.editor_rail,
             history,
             thumbs: HashMap::new(),
@@ -292,6 +364,7 @@ impl EditorWindow {
             press: None,
             raster: None,
             requested: None,
+            rendering: false,
             render: None,
             toast: None,
             toasts: 0,
@@ -355,34 +428,55 @@ impl EditorWindow {
                 cx.notify();
             });
         });
-        self.open = vec![id];
+        self.picks = collage::Picks::single(id);
+        self.members.clear();
+        self.collage = None;
+        self.drag = None;
         self.content = content;
         self._load = load_task;
         self.ocr = Ocr::Loading;
         self.selection = None;
         self.press = None;
+        self.reset_raster();
+        cx.notify();
+    }
+
+    /// Drops the raster when the stage shows something else.
+    fn reset_raster(&mut self) {
         self.raster = None;
         self.requested = None;
+        self.rendering = false;
         self.render = None;
-        cx.notify();
     }
 
     /// A rail click: switches this window to an image, unless another
     /// window already shows it, which is focused instead. Recordings open
-    /// the way the preview card opens them.
-    fn pick(&mut self, capture: &Capture, window: &mut Window, cx: &mut Context<Self>) {
+    /// the way the preview card opens them. With ⌘ it adds the capture to
+    /// the collage or takes it out.
+    fn pick(&mut self, capture: &Capture, command: bool, cx: &mut Context<Self>) {
+        if command {
+            return self.toggle_pick(capture, cx);
+        }
         if capture.kind == CaptureKind::Video {
             self.host.reveal(&capture.path);
             return;
         }
-        if self.open.contains(&capture.id) {
+        if !self.picks.is_collage() && self.picks.contains(&capture.id) {
             return;
         }
-        let this_window = window.window_handle().window_id();
+        if self.focus_other_window(&capture.id, cx) {
+            return;
+        }
+        self.show_single(capture.id.clone(), cx);
+    }
+
+    /// Focuses the window showing `id`, if it isn't this one.
+    fn focus_other_window(&self, id: &str, cx: &mut Context<Self>) -> bool {
+        let this_window = self.handle.window_id();
         let other = cx
             .default_global::<EditorWindows>()
             .0
-            .get(&capture.id)
+            .get(id)
             .copied()
             .filter(|handle| handle.window_id() != this_window);
         if let Some(other) = other
@@ -391,16 +485,224 @@ impl EditorWindow {
                 .is_ok()
         {
             cx.activate(true);
-            return;
+            return true;
         }
-        // This window now answers for the new capture only.
+        false
+    }
+
+    /// Shows one capture, from the collage's images when it has it. This
+    /// window then answers for that capture only, unless another window
+    /// already does.
+    fn show_single(&mut self, id: String, cx: &mut Context<Self>) {
+        let this_window = self.handle.window_id();
         let windows = &mut cx.default_global::<EditorWindows>().0;
         windows.retain(|_, handle| handle.window_id() != this_window);
-        if let Some(handle) = window.window_handle().downcast::<EditorWindow>() {
-            windows.insert(capture.id.clone(), handle);
+        if let Some(handle) = self.handle.downcast::<EditorWindow>() {
+            windows.entry(id.clone()).or_insert(handle);
         }
-        let load = self.host.load(capture);
-        self.show_capture(capture.id.clone(), load, cx);
+        let load = match self.members.get(&id) {
+            Some(Member::Ready { source, inset }) => Load::Ready(source.clone(), *inset),
+            _ => self
+                .history
+                .iter()
+                .find(|capture| capture.id == id)
+                .map_or(Load::Failed, |capture| self.host.load(capture)),
+        };
+        self.show_capture(id, load, cx);
+    }
+
+    /// ⌘-click: collage membership. Only images can join.
+    fn toggle_pick(&mut self, capture: &Capture, cx: &mut Context<Self>) {
+        if capture.kind == CaptureKind::Video {
+            self.show_toast("Only screenshots can join a collage", cx);
+            return;
+        }
+        let entering = !self.picks.is_collage();
+        match self.picks.toggle(&capture.id) {
+            collage::Toggle::Full => {
+                self.show_toast(format!("Up to {} captures", collage::LIMIT), cx)
+            }
+            collage::Toggle::Unchanged => {}
+            collage::Toggle::Removed if !self.picks.is_collage() => {
+                let id = self.picks.first().to_string();
+                self.show_single(id, cx);
+            }
+            collage::Toggle::Added | collage::Toggle::Removed => {
+                if entering {
+                    // The image already on screen is the first member.
+                    let first = self.picks.first().to_string();
+                    if let Content::Ready { source, inset } = &self.content {
+                        let (source, inset) = (source.clone(), *inset);
+                        self.members.insert(first, Member::Ready { source, inset });
+                    }
+                    self.selection = None;
+                    self.press = None;
+                }
+                let missing: Vec<Capture> = self
+                    .picks
+                    .picked()
+                    .iter()
+                    .filter(|id| !self.members.contains_key(*id))
+                    .map(|id| {
+                        self.history
+                            .iter()
+                            .chain(std::iter::once(capture))
+                            .find(|known| known.id == *id)
+                            .cloned()
+                            .unwrap_or_else(|| Capture {
+                                id: id.clone(),
+                                kind: CaptureKind::Image,
+                                path: PathBuf::new(),
+                            })
+                    })
+                    .collect();
+                for member in &missing {
+                    self.load_member(member, cx);
+                }
+                self.collage_changed(cx);
+            }
+        }
+    }
+
+    /// The members changed: a new count starts again from `default_layout`.
+    fn collage_changed(&mut self, cx: &mut Context<Self>) {
+        let picks = &self.picks;
+        self.members.retain(|id, _| picks.contains(id));
+        self.collage = None;
+        self.drag = None;
+        self.reset_raster();
+        self.drop_failed_members(cx);
+        cx.notify();
+    }
+
+    fn load_member(&mut self, capture: &Capture, cx: &mut Context<Self>) {
+        let member = match self.host.load(capture) {
+            Load::Ready(source, inset) => Member::Ready { source, inset },
+            Load::Pending => Member::Loading {
+                _task: Task::ready(()),
+            },
+            Load::Failed => Member::Failed,
+            Load::Path(path) => {
+                let decode = cx.background_spawn(async move {
+                    let source = Source::from_png(&std::fs::read(path)?)?;
+                    let inset = compose::detect_edge_color(&source);
+                    Ok::<_, color_eyre::Report>((Arc::new(source), inset))
+                });
+                let id = capture.id.clone();
+                Member::Loading {
+                    _task: cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                        let result = decode.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if !matches!(this.members.get(&id), Some(Member::Loading { .. })) {
+                                return;
+                            }
+                            let member = match result {
+                                Ok((source, inset)) => Member::Ready { source, inset },
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not load a collage capture");
+                                    Member::Failed
+                                }
+                            };
+                            this.members.insert(id, member);
+                            this.drop_failed_members(cx);
+                            cx.notify();
+                        });
+                    }),
+                }
+            }
+        };
+        self.members.insert(capture.id.clone(), member);
+    }
+
+    /// Captures that could not load leave the collage.
+    fn drop_failed_members(&mut self, cx: &mut Context<Self>) {
+        let failed: Vec<String> = self
+            .picks
+            .picked()
+            .iter()
+            .filter(|id| matches!(self.members.get(*id), Some(Member::Failed)))
+            .cloned()
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        for id in &failed {
+            self.picks.toggle(id);
+            self.members.remove(id);
+        }
+        self.show_toast("This capture is no longer available.", cx);
+        if self.picks.is_collage() {
+            self.collage = None;
+            self.reset_raster();
+        } else {
+            let id = self.picks.first().to_string();
+            self.show_single(id, cx);
+        }
+    }
+
+    /// Esc in a collage: back to the first capture picked.
+    fn leave_collage(&mut self, cx: &mut Context<Self>) {
+        let id = self.picks.first().to_string();
+        self.show_single(id, cx);
+    }
+
+    /// `ss preview editor --collage N`: ⌘-clicks these captures in turn.
+    pub fn show_collage(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        for id in ids {
+            if self.picks.contains(id) {
+                continue;
+            }
+            if let Some(capture) = self.history.iter().find(|capture| capture.id == *id) {
+                let capture = capture.clone();
+                self.toggle_pick(&capture, cx);
+            }
+        }
+    }
+
+    /// Every member's image in cell order, and the arrangement, picking
+    /// `default_layout` for their shapes the first time all have loaded.
+    fn collage_parts(&mut self) -> Option<CollageParts> {
+        if !self.picks.is_collage() {
+            return None;
+        }
+        let mut sources = Vec::new();
+        let mut insets = Vec::new();
+        for id in self.picks.cells() {
+            let Some(Member::Ready { source, inset }) = self.members.get(id) else {
+                return None;
+            };
+            sources.push(source.clone());
+            insets.push(*inset);
+        }
+        let sizes: Vec<(u32, u32)> = sources
+            .iter()
+            .map(|source| (source.width(), source.height()))
+            .collect();
+        if self.collage.is_none() {
+            let aspects: Vec<f64> = sizes
+                .iter()
+                .map(|&(width, height)| f64::from(width) / f64::from(height.max(1)))
+                .collect();
+            let preset = compose::collage::default_layout(&aspects)?;
+            let mut collage = Collage::new(preset);
+            collage.gap = self.gap;
+            self.collage = Some(collage);
+        }
+        Some(CollageParts {
+            sources,
+            insets,
+            sizes,
+            collage: self.collage.clone()?,
+        })
+    }
+
+    fn set_preset(&mut self, preset: compose::collage::Preset, cx: &mut Context<Self>) {
+        if let Some(current) = &self.collage
+            && current.preset != preset
+        {
+            self.collage = Some(collage::with_preset(current, preset));
+            cx.notify();
+        }
     }
 
     fn toggle_rail(&mut self, cx: &mut Context<Self>) {
@@ -512,24 +814,61 @@ impl EditorWindow {
         }
     }
 
-    fn export(&self, cx: &mut Context<Self>) -> Option<Task<color_eyre::Result<Vec<u8>>>> {
-        let (source, inset) = self.ready()?;
+    /// The full-resolution PNG, and for a collage what to remember once it
+    /// joins the history.
+    fn export(&mut self, cx: &mut Context<Self>) -> Option<Export> {
         let style = self.style.clone();
-        Some(cx.background_spawn(async move { compose::export_png(&source, &style, inset) }))
+        if self.picks.is_collage() {
+            let parts = self.collage_parts()?;
+            let key = RasterKey {
+                style: style.clone(),
+                scale: 1000,
+                checker: 0,
+                collage: Some((self.picks.cells().to_vec(), parts.collage.clone())),
+            };
+            let task = cx.background_spawn(async move {
+                let sources: Vec<&Source> = parts.sources.iter().map(Arc::as_ref).collect();
+                compose::collage::export_png(&sources, &parts.collage, &style, &parts.insets)
+            });
+            return Some(Export {
+                task,
+                collage: Some(key),
+            });
+        }
+        let (source, inset) = self.ready()?;
+        Some(Export {
+            task: cx.background_spawn(async move { compose::export_png(&source, &style, inset) }),
+            collage: None,
+        })
+    }
+
+    /// A collage that was copied or saved becomes a capture, once per
+    /// arrangement.
+    fn keep_collage(&mut self, key: Option<RasterKey>, png: Vec<u8>, cx: &mut Context<Self>) {
+        let Some(key) = key else {
+            return;
+        };
+        if self.kept.as_ref() == Some(&key) {
+            return;
+        }
+        self.kept = Some(key);
+        self.host.add_capture(png, cx);
     }
 
     /// Copies the composition; `close` is the double-click "copy & close".
     fn copy_image(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(export) = self.export(cx) else {
+        let Some(Export { task, collage }) = self.export(cx) else {
             return;
         };
         let handle = window.window_handle();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let png = export.await;
+            let png = task.await;
             let _ = this.update(cx, |this, cx| {
-                let written = png
-                    .map_err(|error| error.to_string())
-                    .and_then(|png| this.host.write_png(&png));
+                let written = png.map_err(|error| error.to_string()).and_then(|png| {
+                    this.host.write_png(&png)?;
+                    Ok(png)
+                });
+                let written = written.map(|png| this.keep_collage(collage, png, cx));
                 match written {
                     Ok(()) if close => {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -565,6 +904,7 @@ impl EditorWindow {
     /// ⌘C: the selected text if there is any, otherwise the image.
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = match (&self.ocr, self.selection) {
+            _ if self.picks.is_collage() => String::new(),
             (Ocr::Ready { glyphs, .. }, Some(selection)) => {
                 text_selection::selected_text(glyphs, selection)
             }
@@ -579,7 +919,7 @@ impl EditorWindow {
 
     /// ⌘S writes `ss <date> at <time>.png` to the images folder; ⇧⌘S asks.
     fn save(&mut self, dialog: bool, cx: &mut Context<Self>) {
-        let Some(export) = self.export(cx) else {
+        let Some(Export { task, collage }) = self.export(cx) else {
             return;
         };
         let directory = self.host.images_directory(cx);
@@ -602,7 +942,7 @@ impl EditorWindow {
             let Some(path) = path else {
                 return;
             };
-            let png = export.await;
+            let png = task.await;
             let written = cx
                 .background_spawn({
                     let path = path.clone();
@@ -611,13 +951,16 @@ impl EditorWindow {
                         if let Some(parent) = path.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
-                        std::fs::write(&path, png)?;
-                        Ok::<_, color_eyre::Report>(())
+                        std::fs::write(&path, &png)?;
+                        Ok::<_, color_eyre::Report>(png)
                     }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match written {
-                Ok(()) => this.show_toast(format!("Saved to {}", crate::paths::tildify(&path)), cx),
+                Ok(png) => {
+                    this.keep_collage(collage, png, cx);
+                    this.show_toast(format!("Saved to {}", crate::paths::tildify(&path)), cx);
+                }
                 Err(error) => {
                     tracing::error!(%error, "could not save the image");
                     this.show_toast("Could not save the image", cx);
@@ -639,6 +982,8 @@ impl EditorWindow {
         if modifiers.platform {
             match key {
                 "b" if !modifiers.shift => self.toggle_rail(cx),
+                // The collage has no text.
+                "c" if modifiers.shift && self.picks.is_collage() => {}
                 "c" if modifiers.shift => self.copy_all_text(cx),
                 "c" => self.copy(window, cx),
                 "s" => self.save(modifiers.shift, cx),
@@ -651,15 +996,22 @@ impl EditorWindow {
         }
         match key {
             "escape" => {
-                if self.selection.take().is_some() {
+                if self.picks.is_collage() {
+                    self.leave_collage(cx);
+                } else if self.selection.take().is_some() {
                     cx.notify();
                 } else {
                     window.remove_window();
                 }
             }
-            "h" => {
+            "h" if !self.picks.is_collage() => {
                 self.highlight = !self.highlight;
                 cx.notify();
+            }
+            "r" if self.picks.is_collage() => {
+                if let Some(preset) = self.collage.as_ref().map(|current| current.preset) {
+                    self.set_preset(collage::next_preset(preset), cx);
+                }
             }
             "r" => {
                 let index = RATIOS
@@ -693,6 +1045,10 @@ impl EditorWindow {
             SliderKind::Inset => self.style.inset,
             SliderKind::Radius => self.style.radius,
             SliderKind::Shadow => self.style.shadow,
+            SliderKind::Gap => self
+                .collage
+                .as_ref()
+                .map_or(self.gap, |collage| collage.gap),
         }
     }
 
@@ -703,12 +1059,22 @@ impl EditorWindow {
         if value == self.slider_value(kind) {
             return;
         }
+        if kind == SliderKind::Gap {
+            // Per window: settings.json has no collage fields.
+            self.gap = value;
+            if let Some(collage) = &mut self.collage {
+                collage.gap = value;
+            }
+            cx.notify();
+            return;
+        }
         self.update(
             |style| match kind {
                 SliderKind::Padding => style.padding = value,
                 SliderKind::Inset => style.inset = value,
                 SliderKind::Radius => style.radius = value,
                 SliderKind::Shadow => style.shadow = value,
+                SliderKind::Gap => {}
             },
             cx,
         );
@@ -725,6 +1091,47 @@ impl EditorWindow {
         let y =
             f64::from(f32::from(position.y - geometry.origin.y)) / scale - layout.image.y as f64;
         Some((x, y))
+    }
+
+    /// A point in window coordinates → collage output pixels.
+    fn output_point(&self, position: Point<Pixels>) -> (f64, f64) {
+        let geometry = self.geometry;
+        let scale = f64::from(geometry.display_scale);
+        (
+            f64::from(f32::from(position.x - geometry.origin.x)) / scale,
+            f64::from(f32::from(position.y - geometry.origin.y)) / scale,
+        )
+    }
+
+    /// A press on the collage: a gap to move, or a picture to pan or swap.
+    fn press_collage(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(parts) = self.collage_parts() else {
+            return;
+        };
+        let Some(layout) = parts.layout(&self.style) else {
+            return;
+        };
+        let (x, y) = self.output_point(event.position);
+        let slack = f64::from(GAP_SLACK / self.geometry.display_scale);
+        self.drag = collage::Drag::start(&parts.collage, &layout, x, y, slack);
+        cx.notify();
+    }
+
+    fn drag_collage(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(mut drag), Some(parts)) = (self.drag, self.collage_parts()) else {
+            return;
+        };
+        let Some(layout) = parts.layout(&self.style) else {
+            return;
+        };
+        let (x, y) = self.output_point(position);
+        let mut collage = parts.collage;
+        drag.update(&mut collage, &layout, &parts.sizes, x, y);
+        if Some(drag) != self.drag || self.collage.as_ref() != Some(&collage) {
+            self.drag = Some(drag);
+            self.collage = Some(collage);
+            cx.notify();
+        }
     }
 
     fn press_text(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -761,6 +1168,10 @@ impl EditorWindow {
             self.set_slider(kind, event.position.x, cx);
             return;
         }
+        if self.drag.is_some() {
+            self.drag_collage(event.position, cx);
+            return;
+        }
         let Some(press) = &mut self.press else {
             return;
         };
@@ -782,6 +1193,13 @@ impl EditorWindow {
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.drag.take() {
+            if let (Some((a, b)), Some(collage)) = (drag.finish(), &mut self.collage) {
+                self.picks.swap(a, b);
+                collage::swap_focus(collage, a, b);
+            }
+            cx.notify();
+        }
         if self.slider.take().is_some() || self.press.take().is_some() {
             cx.notify();
         }
@@ -821,38 +1239,78 @@ impl EditorWindow {
         );
     }
 
-    /// Renders the stage raster in the background; the latest request wins
-    /// and the previous raster stays on screen meanwhile.
+    /// Renders the stage raster in the background, one render at a time:
+    /// the previous raster stays on screen meanwhile, and whatever changed
+    /// during a render (a drag, a slider) is rendered next.
     fn request_raster(&mut self, display_scale: f32, scale_factor: f32, cx: &mut Context<Self>) {
-        let Some((source, inset)) = self.ready() else {
-            return;
-        };
         let raster_scale = (display_scale * scale_factor).min(1.0);
         // The checkerboard's 8 pt squares, in raster pixels.
         let checker = (8.0 * raster_scale / display_scale).round().max(1.0) as u32;
+        let parts = if self.picks.is_collage() {
+            let Some(parts) = self.collage_parts() else {
+                return;
+            };
+            Some(parts)
+        } else {
+            None
+        };
         let key = RasterKey {
             style: self.style.clone(),
             scale: (raster_scale * 1000.0).round() as u32,
             checker,
+            collage: parts
+                .as_ref()
+                .map(|parts| (self.picks.cells().to_vec(), parts.collage.clone())),
         };
-        if self.requested.as_ref() == Some(&key) {
+        if self.rendering || self.requested.as_ref() == Some(&key) {
             return;
         }
+        let single = match &parts {
+            Some(_) => None,
+            None => match self.ready() {
+                Some(ready) => Some(ready),
+                None => return,
+            },
+        };
         self.requested = Some(key.clone());
+        self.rendering = true;
         let task = cx.background_spawn(async move {
-            let mut image =
-                compose::render_preview(&source, &key.style, inset, f64::from(key.scale) / 1000.0);
-            if key.style.background == BackgroundId::None {
-                image = over_checkerboard(&image, key.checker, (0xe9e6e2, 0xf4f2ef));
-            }
-            (key, crate::thumbnail::render_image(image))
+            let scale = f64::from(key.scale) / 1000.0;
+            let image = match (parts, single) {
+                (Some(parts), _) => {
+                    let sources: Vec<&Source> = parts.sources.iter().map(Arc::as_ref).collect();
+                    compose::collage::render_preview(
+                        &sources,
+                        &parts.collage,
+                        &key.style,
+                        &parts.insets,
+                        scale,
+                    )
+                    .inspect_err(|error| tracing::error!(%error, "could not render the collage"))
+                    .ok()
+                }
+                (None, Some((source, inset))) => {
+                    Some(compose::render_preview(&source, &key.style, inset, scale))
+                }
+                (None, None) => None,
+            };
+            let image = image.map(|mut image| {
+                if key.style.background == BackgroundId::None {
+                    image = over_checkerboard(&image, key.checker, (0xe9e6e2, 0xf4f2ef));
+                }
+                crate::thumbnail::render_image(image)
+            });
+            (key, image)
         });
         self.render = Some(
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let (key, image) = task.await;
                 let _ = this.update(cx, |this, cx| {
                     if this.requested.as_ref() == Some(&key) {
-                        this.raster = Some(image);
+                        this.rendering = false;
+                        if let Some(image) = image {
+                            this.raster = Some(image);
+                        }
                         cx.notify();
                     }
                 });
@@ -926,24 +1384,24 @@ impl EditorWindow {
             .into_any_element()
     }
 
-    fn render_stage(
+    /// Centres a `width` × `height` composition on the stage, records where
+    /// it is for mouse mapping and asks for its raster. Returns its offset in
+    /// the stage, its size on screen and the display scale.
+    fn place_composition(
         &mut self,
-        source: &Source,
+        width: i64,
+        height: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let layout = compose::compute_layout(&self.style, source.width(), source.height());
+    ) -> (Point<Pixels>, gpui::Size<Pixels>, f32) {
         let viewport = window.viewport_size();
         let rail_width = px(self.rail_width());
         let stage = size(
             viewport.width - px(SIDEBAR_WIDTH) - rail_width,
             viewport.height - px(HEADER_HEIGHT + FOOTER_HEIGHT),
         );
-        let scale = display_scale(stage, &layout);
-        let composition = size(
-            px(layout.width as f32 * scale),
-            px(layout.height as f32 * scale),
-        );
+        let scale = display_scale(stage, width, height);
+        let composition = size(px(width as f32 * scale), px(height as f32 * scale));
         let local = point(
             (stage.width - composition.width) / 2.0,
             (stage.height - composition.height) / 2.0,
@@ -953,6 +1411,122 @@ impl EditorWindow {
             display_scale: scale,
         };
         self.request_raster(scale, window.scale_factor(), cx);
+        (local, composition, scale)
+    }
+
+    /// The collage on the stage, with grab handles over its cards and gaps
+    /// and the swap target ringed while a picture is carried.
+    fn render_collage_stage(
+        &mut self,
+        parts: &CollageParts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(layout) = parts.layout(&self.style) else {
+            return div().flex_1().into_any_element();
+        };
+        let (local, composition, scale) =
+            self.place_composition(layout.width, layout.height, window, cx);
+        let (carried, target) = match self.drag {
+            Some(collage::Drag::Cell { cell, target, .. }) => (Some(cell), target),
+            _ => (None, None),
+        };
+        let radius = px((layout.radius * f64::from(scale)) as f32);
+        let cells = layout.cells.iter().enumerate().map(|(index, cell)| {
+            let card = cell.card;
+            div()
+                .absolute()
+                .debug_selector(move || format!("collage-cell-{index}"))
+                .left(px(card.x as f32 * scale))
+                .top(px(card.y as f32 * scale))
+                .w(px(card.width as f32 * scale))
+                .h(px(card.height as f32 * scale))
+                .rounded(radius)
+                .cursor(if carried == Some(index) {
+                    CursorStyle::ClosedHand
+                } else {
+                    CursorStyle::OpenHand
+                })
+                .when(target == Some(index), |cell| {
+                    cell.debug_selector(|| "collage-target".into())
+                        .bg(alpha(ACCENT, 0.12))
+                        .shadow(thumbnail_ring(true, WHITE))
+                })
+                .when(target.is_some() && carried == Some(index), |cell| {
+                    cell.bg(alpha(WHITE, 0.35))
+                })
+        });
+        let slack = GAP_SLACK;
+        let gaps = layout.gaps.iter().enumerate().map(|(index, gap)| {
+            let rect = gap.rect;
+            div()
+                .absolute()
+                .debug_selector(move || format!("collage-gap-{index}"))
+                .left(px(rect.x as f32 * scale - slack))
+                .top(px(rect.y as f32 * scale - slack))
+                .w(px(rect.width as f32 * scale + slack * 2.0))
+                .h(px(rect.height as f32 * scale + slack * 2.0))
+                .cursor(match gap.axis {
+                    compose::collage::Axis::X => CursorStyle::ResizeLeftRight,
+                    compose::collage::Axis::Y => CursorStyle::ResizeUpDown,
+                })
+        });
+        let composition_element = div()
+            .id("composition")
+            .debug_selector(|| "composition".into())
+            .absolute()
+            .left(local.x)
+            .top(local.y)
+            .w(composition.width)
+            .h(composition.height)
+            .when_some(self.raster.clone(), |element, raster| {
+                element.child(img(ImageSource::Render(raster)).size_full())
+            })
+            .children(cells)
+            .children(gaps)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.press_collage(event, cx);
+                }),
+            );
+        self.stage(composition_element.into_any_element(), cx)
+    }
+
+    /// The stage around a composition: double-clicking the backdrop copies
+    /// and closes.
+    fn stage(&mut self, composition: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("stage")
+            .debug_selector(|| "stage".into())
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    // Double-clicking the backdrop (not the image) copies and closes.
+                    if event.click_count == 2 {
+                        this.copy_image(true, window, cx);
+                    } else if this.selection.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(composition)
+            .into_any_element()
+    }
+
+    fn render_stage(
+        &mut self,
+        source: &Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let layout = compose::compute_layout(&self.style, source.width(), source.height());
+        let (local, composition, scale) =
+            self.place_composition(layout.width, layout.height, window, cx);
 
         let glyph_layer = match &self.ocr {
             Ocr::Ready { glyphs, .. } => {
@@ -1003,26 +1577,7 @@ impl EditorWindow {
                 Animation::new(RISE_IN).with_easing(ease_out_soft()),
                 |element, delta| element.opacity(delta).mt(px(8.0 * (1.0 - delta))),
             );
-
-        div()
-            .id("stage")
-            .debug_selector(|| "stage".into())
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    // Double-clicking the backdrop (not the image) copies and closes.
-                    if event.click_count == 2 {
-                        this.copy_image(true, window, cx);
-                    } else if this.selection.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(composition_element)
-            .into_any_element()
+        self.stage(composition_element.into_any_element(), cx)
     }
 
     fn render_footer(&self, cx: &mut Context<Self>, window: &Window) -> Div {
@@ -1068,7 +1623,9 @@ impl EditorWindow {
             )
     }
 
-    fn render_sidebar(&mut self, inset: [u8; 3], cx: &mut Context<Self>) -> AnyElement {
+    /// The style controls. `inset` is the single image's edge colour; a
+    /// collage passes `None`, gets the LAYOUT section first and no TEXT.
+    fn render_sidebar(&mut self, inset: Option<[u8; 3]>, cx: &mut Context<Self>) -> AnyElement {
         let slider_row = |this: &Self,
                           kind: SliderKind,
                           label: &'static str,
@@ -1094,20 +1651,44 @@ impl EditorWindow {
             .text_size(px(TEXT_XS))
             .text_color(rgb(MUTED))
             .child("edge color")
-            .child(
-                div()
-                    .size(px(12.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(alpha(0x000000, 0.2))
-                    .bg(gpui::Rgba {
-                        r: f32::from(inset[0]) / 255.0,
-                        g: f32::from(inset[1]) / 255.0,
-                        b: f32::from(inset[2]) / 255.0,
-                        a: 1.0,
-                    }),
-            )
+            // Each collage card has its own.
+            .when_some(inset, |hint, inset| {
+                hint.child(
+                    div()
+                        .size(px(12.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(alpha(0x000000, 0.2))
+                        .bg(gpui::Rgba {
+                            r: f32::from(inset[0]) / 255.0,
+                            g: f32::from(inset[1]) / 255.0,
+                            b: f32::from(inset[2]) / 255.0,
+                            a: 1.0,
+                        }),
+                )
+            })
             .into_any_element();
+
+        let layout_section = self.collage.as_ref().map(|current| {
+            let tiles: Vec<AnyElement> =
+                compose::collage::Preset::for_count(current.preset.count())
+                    .map(|preset| {
+                        layout_tile(
+                            SharedString::from(format!("layout-{}", preset.id())),
+                            &preset.diagram(),
+                            collage::label(preset),
+                            preset == current.preset,
+                        )
+                        .debug_selector(move || format!("layout-{}", preset.id()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_preset(preset, cx)))
+                        .into_any_element()
+                    })
+                    .collect();
+            section("Layout", Some(kbd("R").into_any_element()))
+                .gap(px(14.0))
+                .child(div().flex().gap_2().children(tiles))
+                .child(slider_row(self, SliderKind::Gap, "Gap", None, cx))
+        });
 
         let spacing = section("Spacing", None)
             .gap(px(14.0))
@@ -1223,7 +1804,9 @@ impl EditorWindow {
             );
 
         let this = cx.entity().downgrade();
-        let size_section = section("Size", Some(kbd("R").into_any_element())).child(segmented(
+        // R cycles the collage layouts instead.
+        let size_aside = inset.map(|_| kbd("R").into_any_element());
+        let size_section = section("Size", size_aside).child(segmented(
             "ratio",
             &RATIOS,
             self.style.ratio,
@@ -1325,14 +1908,50 @@ impl EditorWindow {
                     .flex()
                     .flex_col()
                     .gap(px(SECTION_GAP))
+                    .children(layout_section)
                     .child(spacing)
                     .child(card)
                     .child(background_section)
                     .child(size_section)
-                    .child(text_section),
+                    .when(inset.is_some(), |sections| sections.child(text_section)),
             )
             .into_any_element()
     }
+}
+
+/// The header (`title`), stage and footer beside the sidebar.
+fn main_area(title: String, stage: AnyElement, footer: Div, sidebar: AnyElement) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(HEADER_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(MUTED))
+                        .debug_selector(|| "title".into())
+                        .child(title),
+                )
+                .child(stage)
+                .child(footer),
+        )
+        .child(sidebar)
+        .into_any_element()
 }
 
 /// Composites `image` over a two-colour checkerboard of `square` pixels.
@@ -1398,64 +2017,49 @@ impl Render for EditorWindow {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
             );
 
-        let body = match &self.content {
-            Content::Loading => self.render_loading(),
-            Content::Failed => div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(TEXT_BASE))
-                .text_color(rgb(INK_SOFT))
-                .child("This capture is no longer available.")
-                .into_any_element(),
-            Content::Ready { source, inset } => {
-                let (source, inset) = (source.clone(), *inset);
-                let stage = self.render_stage(&source, window, cx);
-                let footer = self.render_footer(cx, window);
-                let sidebar = self.render_sidebar(inset, cx);
-                div()
+        let body = if self.picks.is_collage() {
+            match self.collage_parts() {
+                Some(parts) => {
+                    let stage = self.render_collage_stage(&parts, window, cx);
+                    let footer = self.render_footer(cx, window);
+                    let sidebar = self.render_sidebar(None, cx);
+                    let title = format!("Collage · {} captures", self.picks.picked().len());
+                    main_area(title, stage, footer, sidebar)
+                }
+                None => self.render_loading(),
+            }
+        } else {
+            match &self.content {
+                Content::Loading => self.render_loading(),
+                Content::Failed => div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .h(px(HEADER_HEIGHT))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(TEXT_SM))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{} × {}", source.width(), source.height())),
-                            )
-                            .child(stage)
-                            .child(footer),
-                    )
-                    .child(sidebar)
-                    .into_any_element()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(TEXT_BASE))
+                    .text_color(rgb(INK_SOFT))
+                    .child("This capture is no longer available.")
+                    .into_any_element(),
+                Content::Ready { source, inset } => {
+                    let (source, inset) = (source.clone(), *inset);
+                    let stage = self.render_stage(&source, window, cx);
+                    let footer = self.render_footer(cx, window);
+                    let sidebar = self.render_sidebar(Some(inset), cx);
+                    let title = format!("{} × {}", source.width(), source.height());
+                    main_area(title, stage, footer, sidebar)
+                }
             }
         };
         let rail = self.rail.then(|| {
             self.request_thumbnails(cx);
             let this = cx.entity().downgrade();
-            let pick: rail::Pick = Rc::new(move |capture, window, cx| {
-                let _ = this.update(cx, |this, cx| this.pick(capture, window, cx));
+            let pick: rail::Pick = Rc::new(move |capture, command, _, cx| {
+                let _ = this.update(cx, |this, cx| this.pick(capture, command, cx));
             });
             let rows = rail::rows(&self.history, &jiff::Zoned::now());
-            rail::render(&rows, &self.thumbs, &self.open, pick)
+            rail::render(&rows, &self.thumbs, &self.picks, pick)
         });
         let toggle_left = if self.rail {
             rail::RAIL_WIDTH + TOGGLE_GAP
@@ -1556,6 +2160,10 @@ impl EditorHost for AppEditorHost {
             tracing::error!(%error, "could not save the rail setting");
         }
     }
+
+    fn add_capture(&self, png: Vec<u8>, cx: &mut App) {
+        crate::actions::add_image(png, cx);
+    }
 }
 
 #[cfg(test)]
@@ -1576,6 +2184,7 @@ mod tests {
         recognized: RefCell<Vec<String>>,
         revealed: RefCell<Vec<PathBuf>>,
         rails: RefCell<Vec<bool>>,
+        added: RefCell<Vec<usize>>,
     }
 
     impl FakeHost {
@@ -1647,6 +2256,10 @@ mod tests {
 
         fn save_rail(&self, shown: bool, _: &mut App) {
             self.rails.borrow_mut().push(shown);
+        }
+
+        fn add_capture(&self, png: Vec<u8>, _: &mut App) {
+            self.added.borrow_mut().push(png.len());
         }
 
         fn recognize(&self, id: &str, _: &mut App) -> Task<Result<Arc<TextLayout>, SharedString>> {
@@ -1842,7 +2455,7 @@ mod tests {
     fn shown(view: &Entity<EditorWindow>, cx: &mut VisualTestContext) -> (Vec<String>, u32) {
         view.read_with(cx, |view, _| {
             let width = view.ready().map_or(0, |(source, _)| source.width());
-            (view.open.clone(), width)
+            (view.picks.picked().to_vec(), width)
         })
     }
 
@@ -1925,7 +2538,8 @@ mod tests {
         // b is open elsewhere: focus that window, keep this one on a.
         click(cx, "rail-item-b");
         let open = |cx: &mut VisualTestContext, handle: WindowHandle<EditorWindow>| {
-            cx.cx.update(|cx| handle.read(cx).unwrap().open.clone())
+            cx.cx
+                .update(|cx| handle.read(cx).unwrap().picks.picked().to_vec())
         };
         assert_eq!(open(cx, first), ["a"]);
         assert_eq!(open(cx, second), ["b"]);
@@ -1977,6 +2591,202 @@ mod tests {
         assert!(d.top() < cx.debug_bounds("rail-item-b").unwrap().top());
     }
 
+    fn command_click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not on screen"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::command());
+        cx.run_until_parked();
+    }
+
+    fn toast_text(view: &Entity<EditorWindow>, cx: &mut VisualTestContext) -> Option<String> {
+        view.read_with(cx, |view, _| {
+            view.toast.clone().map(|(_, message)| message.to_string())
+        })
+    }
+
+    fn cells(view: &Entity<EditorWindow>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |view, _| view.picks.cells().to_vec())
+    }
+
+    fn preset(
+        view: &Entity<EditorWindow>,
+        cx: &mut VisualTestContext,
+    ) -> Option<compose::collage::Preset> {
+        view.read_with(cx, |view, _| view.collage.as_ref().map(|c| c.preset))
+    }
+
+    #[gpui::test]
+    fn command_click_builds_a_numbered_collage_of_up_to_four(cx: &mut TestAppContext) {
+        let host = FakeHost::with_history(&["a", "b", "c", "d", "e"]);
+        let (_, view, cx) = open_with(cx, host);
+        command_click(cx, "rail-item-b");
+        assert_eq!(shown(&view, cx).0, ["a", "b"]);
+        assert!(
+            cx.debug_bounds("collage-cell-1").is_some(),
+            "the stage shows the collage"
+        );
+        let badge = cx.debug_bounds("rail-badge-1").unwrap();
+        assert!(
+            cx.debug_bounds("rail-item-a")
+                .unwrap()
+                .contains(&badge.center())
+        );
+        let badge = cx.debug_bounds("rail-badge-2").unwrap();
+        assert!(
+            cx.debug_bounds("rail-item-b")
+                .unwrap()
+                .contains(&badge.center())
+        );
+        // The layout picker offers the two-capture layouts, above the rest.
+        let side = cx.debug_bounds("layout-side").unwrap();
+        assert!(cx.debug_bounds("layout-stacked").is_some());
+        assert!(side.top() < cx.debug_bounds("swatch-0").unwrap().top());
+
+        command_click(cx, "rail-item-d");
+        command_click(cx, "rail-item-c");
+        assert_eq!(shown(&view, cx).0, ["a", "b", "d", "c"]);
+        let badge = cx.debug_bounds("rail-badge-3").unwrap();
+        assert!(
+            cx.debug_bounds("rail-item-d")
+                .unwrap()
+                .contains(&badge.center())
+        );
+
+        command_click(cx, "rail-item-e");
+        assert_eq!(shown(&view, cx).0.len(), 4);
+        assert_eq!(toast_text(&view, cx).as_deref(), Some("Up to 4 captures"));
+
+        command_click(cx, "rail-item-v");
+        assert_eq!(shown(&view, cx).0.len(), 4, "recordings can't join");
+        assert_eq!(
+            toast_text(&view, cx).as_deref(),
+            Some("Only screenshots can join a collage")
+        );
+    }
+
+    #[gpui::test]
+    fn every_way_out_of_a_collage(cx: &mut TestAppContext) {
+        let host = FakeHost::with_history(&["a", "b", "c"]);
+        let (_, view, cx) = open_with(cx, host);
+        let window = cx.window_handle();
+
+        // Esc goes back to the first capture picked and keeps the window.
+        command_click(cx, "rail-item-c");
+        command_click(cx, "rail-item-b");
+        key(cx, "escape");
+        assert_eq!(shown(&view, cx), (vec!["a".to_string()], 100));
+        assert!(cx.cx.windows().contains(&window));
+
+        // A plain click shows that capture alone.
+        command_click(cx, "rail-item-b");
+        click(cx, "rail-item-c");
+        assert_eq!(shown(&view, cx), (vec!["c".to_string()], 120));
+
+        // ⌘-clicking until one is left.
+        command_click(cx, "rail-item-a");
+        command_click(cx, "rail-item-b");
+        command_click(cx, "rail-item-c");
+        command_click(cx, "rail-item-a");
+        assert_eq!(shown(&view, cx), (vec!["b".to_string()], 110));
+        // The last one stays.
+        command_click(cx, "rail-item-b");
+        assert_eq!(shown(&view, cx).0, ["b"]);
+        view.read_with(cx, |view, _| assert!(matches!(view.ocr, Ocr::Ready { .. })));
+    }
+
+    #[gpui::test]
+    fn layouts_follow_the_count_and_r_cycles_them(cx: &mut TestAppContext) {
+        use compose::collage::Preset;
+        let host = FakeHost::with_history(&["a", "b", "c"]);
+        let (_, view, cx) = open_with(cx, host);
+        command_click(cx, "rail-item-b");
+        // Landscape captures start stacked.
+        assert_eq!(preset(&view, cx), Some(Preset::Stacked));
+        let ratio = style(&view, cx).ratio;
+        key(cx, "r");
+        assert_eq!(preset(&view, cx), Some(Preset::SideBySide));
+        assert_eq!(
+            style(&view, cx).ratio,
+            ratio,
+            "R no longer changes the size"
+        );
+        click(cx, "layout-stacked");
+        assert_eq!(preset(&view, cx), Some(Preset::Stacked));
+
+        // A third capture starts again from the default for three.
+        command_click(cx, "rail-item-c");
+        assert_eq!(preset(&view, cx), Some(Preset::LargeLeft));
+        assert!(cx.debug_bounds("layout-row").is_some());
+        key(cx, "r r");
+        assert_eq!(preset(&view, cx), Some(Preset::Row));
+    }
+
+    #[gpui::test]
+    fn dragging_on_the_stage_swaps_and_splits(cx: &mut TestAppContext) {
+        let host = FakeHost::with_history(&["a", "b"]);
+        let (_, view, cx) = open_with(cx, host);
+        command_click(cx, "rail-item-b");
+        assert_eq!(cells(&view, cx), ["a", "b"]);
+
+        let from = cx.debug_bounds("collage-cell-0").unwrap().center();
+        let to = cx.debug_bounds("collage-cell-1").unwrap().center();
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let target = cx
+            .debug_bounds("collage-target")
+            .expect("the target is ringed");
+        assert!(target.contains(&to));
+        cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cells(&view, cx), ["b", "a"]);
+        assert_eq!(shown(&view, cx).0, ["a", "b"], "badges keep the pick order");
+
+        // Stacked: the gap is horizontal; dragging it down grows the top cell.
+        let gap = cx.debug_bounds("collage-gap-0").unwrap().center();
+        cx.simulate_mouse_down(gap, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(
+            point(gap.x, gap.y + px(40.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(gap.x, gap.y + px(40.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        let ratio = view.read_with(cx, |view, _| view.collage.as_ref().unwrap().ratios[0]);
+        assert!(ratio > 0.55, "{ratio}");
+        assert_eq!(cells(&view, cx), ["b", "a"], "a split never swaps");
+    }
+
+    #[gpui::test]
+    fn a_copied_collage_joins_the_history_once(cx: &mut TestAppContext) {
+        let host = FakeHost::with_history(&["a", "b"]);
+        let (host, view, cx) = open_with(cx, host);
+        key(cx, "cmd-c");
+        assert!(
+            host.added.borrow().is_empty(),
+            "a single image is already a capture"
+        );
+
+        command_click(cx, "rail-item-b");
+        key(cx, "cmd-c");
+        assert_eq!(host.pngs.borrow().len(), 2);
+        assert_eq!(host.added.borrow().len(), 1);
+        assert_eq!(toast_text(&view, cx).as_deref(), Some("Image copied"));
+        key(cx, "cmd-c");
+        assert_eq!(host.added.borrow().len(), 1, "the same collage again");
+        key(cx, "2");
+        key(cx, "cmd-c");
+        assert_eq!(host.added.borrow().len(), 2);
+        // No text in a collage.
+        key(cx, "cmd-shift-c");
+        assert!(host.texts.borrow().is_empty());
+    }
+
     #[gpui::test]
     fn footer_buttons_are_spaced(cx: &mut TestAppContext) {
         let (_, _, cx) = open(cx);
@@ -1989,10 +2799,13 @@ mod tests {
     fn display_scale_fits_the_stage_with_a_gutter() {
         let layout = compose::compute_layout(&EditorStyle::default(), 1601, 948);
         // Stage 940 × 688: min((940 − 112) / 1813, (688 − 112) / 1160, 1).
-        let scale = display_scale(size(px(940.0), px(688.0)), &layout);
+        let scale = display_scale(size(px(940.0), px(688.0)), layout.width, layout.height);
         assert!((scale - (828.0 / 1813.0f32).min(576.0 / 1160.0)).abs() < 1e-6);
         let small = compose::compute_layout(&EditorStyle::default(), 100, 50);
-        assert_eq!(display_scale(size(px(940.0), px(688.0)), &small), 1.0);
+        assert_eq!(
+            display_scale(size(px(940.0), px(688.0)), small.width, small.height),
+            1.0
+        );
     }
 
     #[test]

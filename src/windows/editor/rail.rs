@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use gpui::{App, Div, FontWeight, ImageSource, RenderImage, Window, div, img, prelude::*, px, rgb};
 
+use super::collage::Picks;
 use crate::capture_store::{Capture, CaptureKind};
 use crate::desktop_ui::{
-    INK, INK_SOFT, MONO_FONT, MUTED, PANEL, STAGE, TEXT_2XS, WHITE, alpha, line, thumbnail_ring,
-    titlebar,
+    INK, INK_SOFT, MONO_FONT, MUTED, PANEL, STAGE, TEXT_2XS, WHITE, alpha, count_badge, line,
+    thumbnail_ring, titlebar,
 };
 
 pub(super) const RAIL_WIDTH: f32 = 96.0;
@@ -125,13 +126,15 @@ pub(super) fn thumb_height(width: u32, height: u32) -> f32 {
     (THUMB_WIDTH * height as f32 / width.max(1) as f32).clamp(THUMB_MIN_HEIGHT, THUMB_MAX_HEIGHT)
 }
 
-pub(super) type Pick = Rc<dyn Fn(&Capture, &mut Window, &mut App)>;
+/// A click on a thumbnail; the flag is whether ⌘ was held.
+pub(super) type Pick = Rc<dyn Fn(&Capture, bool, &mut Window, &mut App)>;
 
-/// The rail. `open` holds the ids this window shows; `pick` runs on click.
+/// The rail. `picks` are the captures this window shows, ringed and, in a
+/// collage, numbered in pick order; `pick` runs on click.
 pub(super) fn render(
     rows: &[Row],
     thumbs: &HashMap<String, Thumb>,
-    open: &[String],
+    picks: &Picks,
     pick: Pick,
 ) -> Div {
     let mut first_group = true;
@@ -150,18 +153,16 @@ pub(super) fn render(
                 .child(label.to_uppercase())
                 .into_any_element()
         }
-        Row::Item { capture, time } => {
-            let selected = open.contains(&capture.id);
-            item(
-                index,
-                capture,
-                time,
-                thumbs.get(&capture.id),
-                selected,
-                &pick,
-            )
-            .into_any_element()
-        }
+        Row::Item { capture, time } => item(
+            index,
+            capture,
+            time,
+            thumbs.get(&capture.id),
+            picks.contains(&capture.id),
+            picks.badge(&capture.id),
+            &pick,
+        )
+        .into_any_element(),
     });
     div()
         .w(px(RAIL_WIDTH))
@@ -196,6 +197,7 @@ fn item(
     time: &str,
     thumb: Option<&Thumb>,
     selected: bool,
+    badge: Option<usize>,
     pick: &Pick,
 ) -> impl IntoElement {
     let id = capture.id.clone();
@@ -282,6 +284,7 @@ fn item(
         .id(("rail-item", index))
         .debug_selector(move || format!("rail-item-{id}"))
         .group("rail-item")
+        .relative()
         .w(px(ITEM_WIDTH))
         .flex_none()
         .flex()
@@ -295,7 +298,7 @@ fn item(
         .when(!selected, |item| {
             item.hover(|item| item.bg(alpha(0x000000, 0.05)))
         })
-        .on_click(move |_, window, cx| pick(&capture, window, cx))
+        .on_click(move |event, window, cx| pick(&capture, event.modifiers().platform, window, cx))
         .child(thumbnail)
         .child(
             div()
@@ -308,6 +311,16 @@ fn item(
                 })
                 .child(time.to_string()),
         )
+        .when_some(badge, |item, badge| {
+            item.child(
+                div()
+                    .absolute()
+                    .top(px(-1.0))
+                    .right(px(-1.0))
+                    .debug_selector(move || format!("rail-badge-{badge}"))
+                    .child(count_badge(badge, PANEL)),
+            )
+        })
 }
 
 #[cfg(test)]

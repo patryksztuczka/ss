@@ -385,6 +385,92 @@ pub(crate) fn thumbnail_ring(selected: bool, gap: u32) -> Vec<BoxShadow> {
     }
 }
 
+/// The blocks of an unselected layout tile.
+const TILE_BLOCK: u32 = 0xd9d5d0;
+
+/// A layout picker option: a 44 pt white tile drawing `cells` (fractions of
+/// the tile, x, y, width, height) as blocks 3 pt apart, over its label.
+/// Selected, the blocks turn accent and the tile gets the swatch ring.
+pub(crate) fn layout_tile(
+    id: impl Into<ElementId>,
+    cells: &[[f64; 4]],
+    label: &'static str,
+    selected: bool,
+) -> Stateful<Div> {
+    const EPSILON: f64 = 1e-6;
+    let half_gap = px(1.5);
+    let blocks = cells.iter().map(|&[x, y, width, height]| {
+        div()
+            .absolute()
+            .left(gpui::relative(x as f32))
+            .top(gpui::relative(y as f32))
+            .w(gpui::relative(width as f32))
+            .h(gpui::relative(height as f32))
+            .when(x > EPSILON, |cell| cell.pl(half_gap))
+            .when(x + width < 1.0 - EPSILON, |cell| cell.pr(half_gap))
+            .when(y > EPSILON, |cell| cell.pt(half_gap))
+            .when(y + height < 1.0 - EPSILON, |cell| cell.pb(half_gap))
+            .child(div().size_full().rounded(px(2.0)).bg(if selected {
+                alpha(ACCENT, 0.45)
+            } else {
+                rgb(TILE_BLOCK)
+            }))
+    });
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w_full()
+                .h(px(44.0))
+                .flex_none()
+                .p(px(8.0))
+                .rounded(px(RADIUS_SWATCH))
+                .bg(rgb(WHITE))
+                .shadow(if selected {
+                    thumbnail_ring(true, PANEL)
+                } else {
+                    vec![ring(0.12), drop_shadow(1.0, 2.0, 0.04)]
+                })
+                .child(div().relative().size_full().children(blocks)),
+        )
+        .child(
+            div()
+                .text_size(px(TEXT_2XS))
+                .line_height(px(14.0))
+                .when(selected, |label| label.font_weight(FontWeight::MEDIUM))
+                .text_color(rgb(if selected { INK } else { MUTED }))
+                .child(label),
+        )
+}
+
+/// A picked capture's number: white on an accent disc, ringed in `gap`.
+pub(crate) fn count_badge(number: usize, gap: u32) -> Div {
+    div()
+        .size(px(18.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(ACCENT))
+        .shadow(vec![BoxShadow {
+            color: rgb(gap).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(2.0),
+        }])
+        .text_size(px(TEXT_2XS))
+        .line_height(px(12.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(WHITE))
+        .child(number.to_string())
+}
+
 /// A titlebar toggle: an SF Symbol and its shortcut on a faint chip while on.
 pub(crate) fn titlebar_toggle(
     id: impl Into<ElementId>,

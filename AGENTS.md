@@ -81,6 +81,11 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
 - `windows::editor::rail`: the editor's recent captures rail (grouping by
   day, thumbnails, the selection ring); ⌘B and `editorRail` in
   `settings.json` show or hide it.
+- `windows::editor::collage`: collage mode's pure rules: picks (⌘-click in
+  the rail, pick-order badges, at most 4, Esc / plain click / ⌘-click back to
+  one), the layout picker and R, and what a stage drag does (swap, split,
+  crop) over `compose::collage`'s geometry. The editor renders and exports
+  the collage; a copied or saved one joins the history (`actions::add_image`).
 - `preview`: `ss preview settings|onboarding`, fixture windows for UI work.
 - `debug`: `ss debug …` tools, debug builds only.
 - `recorder`: one recording at a time over `screencapture -v` (stdin held
@@ -176,6 +181,7 @@ cargo run -- debug poster /tmp/test.mov --out /tmp/poster.png
 scripts/capture-preview.sh /tmp/ss-editor.png editor --highlight
 scripts/capture-preview.sh /tmp/ss-editor-rail.png editor --rail
 scripts/capture-preview.sh /tmp/ss-editor.png editor --image window.png
+scripts/capture-preview.sh /tmp/ss-editor-collage.png editor --collage 3
 scripts/bundle.sh   # target/release/ss.app and the DMG
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings

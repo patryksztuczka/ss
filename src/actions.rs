@@ -293,16 +293,13 @@ fn take_window_screenshot(path: &Path, window_id: u32) -> Result<Option<Vec<u8>>
         .map_err(|error| CaptureError::Failed(format!("Cannot read capture: {error}")))
 }
 
-/// `png` is what the clipboard and the preview get: the capture itself, or
-/// for a window capture its framed export. The editor opens the file.
-fn after_image(capture: Capture, png: &[u8], cx: &mut App) {
+/// Adds a screenshot already in `captures/` to the history, refreshes the
+/// editors' rails and prunes in the background.
+fn keep_image(capture: &Capture, cx: &mut App) {
     let store = cx.global::<Actions>().store.clone();
     store.register(capture.clone());
     crate::windows::editor::history_changed(cx);
-    let prune = cx.background_spawn({
-        let store = store.clone();
-        async move { store.prune() }
-    });
+    let prune = cx.background_spawn(async move { store.prune() });
     cx.spawn(async move |cx: &mut AsyncApp| match prune.await {
         Ok(0) => {}
         Ok(_) => {
@@ -311,6 +308,30 @@ fn after_image(capture: Capture, png: &[u8], cx: &mut App) {
         Err(error) => tracing::warn!(%error, "could not prune capture history"),
     })
     .detach();
+}
+
+/// An image the editor made (a copied or saved collage) becomes a capture
+/// like a screenshot: written to `captures/`, then kept.
+pub fn add_image(png: Vec<u8>, cx: &mut App) {
+    let capture = cx.global::<Actions>().store.new_image();
+    let write = cx.background_spawn({
+        let path = capture.path.clone();
+        async move { fs::write(path, png) }
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| match write.await {
+        Ok(()) => {
+            tracing::info!(id = %capture.id, "added an editor image to the history");
+            let _ = cx.update(|cx| keep_image(&capture, cx));
+        }
+        Err(error) => tracing::error!(%error, "could not add the image to the history"),
+    })
+    .detach();
+}
+
+/// `png` is what the clipboard and the preview get: the capture itself, or
+/// for a window capture its framed export. The editor opens the file.
+fn after_image(capture: Capture, png: &[u8], cx: &mut App) {
+    keep_image(&capture, cx);
     if let Err(error) = crate::clipboard::write_png(png) {
         return report_failure(&format!("Cannot copy image to clipboard: {error}"), cx);
     }

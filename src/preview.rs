@@ -79,6 +79,8 @@ pub struct Options {
     pub load_failed: bool,
     /// Editor: the recent captures rail, with fixture captures.
     pub rail: bool,
+    /// Editor: a collage of the first N fixture screenshots (implies the rail).
+    pub collage: Option<usize>,
     /// Region: "x,y,w,h" of a selection in progress.
     pub drag: Option<String>,
     /// Editor: this PNG instead of the OCR fixture.
@@ -273,21 +275,26 @@ fn open_editor(options: &Options, cx: &mut App) -> Result<()> {
         let inset = crate::compose::detect_edge_color(&source);
         Load::Ready(std::sync::Arc::new(source), inset)
     };
-    let history = if options.rail {
-        rail_history()
-    } else {
-        Vec::new()
-    };
+    let rail = options.rail || options.collage.is_some();
+    let history = if rail { rail_history() } else { Vec::new() };
     let id = history
         .first()
         .map_or_else(|| "preview".to_string(), |capture| capture.id.clone());
-    let rail = options.rail;
+    let collage: Vec<String> = history
+        .iter()
+        .filter(|capture| capture.kind == CaptureKind::Image)
+        .take(options.collage.unwrap_or(0))
+        .map(|capture| capture.id.clone())
+        .collect();
     let handle = editor::open(&id, load, Rc::new(PreviewEditorHost { history }), false, cx)
         .map_err(|error| eyre!("{error}"))?;
     handle
         .update(cx, |view, _, cx| {
             view.set_style(style, cx);
             view.set_rail(rail, cx);
+            if collage.len() > 1 {
+                view.show_collage(&collage, cx);
+            }
         })
         .map_err(|error| eyre!("{error}"))?;
     let (highlight, select) = (options.highlight, options.select);
@@ -384,6 +391,10 @@ impl crate::windows::editor::EditorHost for PreviewEditorHost {
 
     fn save_rail(&self, shown: bool, _: &mut App) {
         tracing::info!(shown, "preview: save rail");
+    }
+
+    fn add_capture(&self, png: Vec<u8>, _: &mut App) {
+        tracing::info!(bytes = png.len(), "preview: add capture");
     }
 }
 
