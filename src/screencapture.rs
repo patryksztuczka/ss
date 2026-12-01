@@ -48,6 +48,18 @@ pub fn rect(file: &Path, area: Rect) -> Result<PathBuf, CaptureError> {
         .ok_or_else(|| CaptureError::Failed("Nothing was captured".into()))
 }
 
+/// Captures one window by its `CGWindowID`, wherever it is and even when
+/// partly covered. `-o` leaves out the window shadow, so the PNG keeps the
+/// window's transparent rounded corners.
+pub fn window(file: &Path, window_id: u32) -> Result<PathBuf, CaptureError> {
+    run(&window_args(window_id), file)?
+        .ok_or_else(|| CaptureError::Failed("Nothing was captured".into()))
+}
+
+fn window_args(window_id: u32) -> [String; 4] {
+    ["-x".into(), "-o".into(), "-l".into(), window_id.to_string()]
+}
+
 fn run(args: &[String], file: &Path) -> Result<Option<PathBuf>, CaptureError> {
     let output = Command::new(SCREENCAPTURE)
         .args(args)
@@ -232,6 +244,11 @@ mod tests {
             "-R-1920,-97,1920,1081"
         );
         assert_eq!(rect_arg(Rect::new(-0.5, 2.5, 10.49, 0.0)), "-R0,3,10,0");
+    }
+
+    #[test]
+    fn window_capture_is_silent_and_shadowless() {
+        assert_eq!(window_args(4242), ["-x", "-o", "-l", "4242"]);
     }
 
     #[test]

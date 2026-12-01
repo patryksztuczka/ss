@@ -131,6 +131,9 @@ enum Command {
         /// Region: a selection in progress, as "x,y,w,h" in points.
         #[arg(long)]
         drag: Option<String>,
+        /// Editor: this PNG instead of the OCR fixture, e.g. a window capture.
+        #[arg(long)]
+        image: Option<std::path::PathBuf>,
     },
     /// Helpers ss runs itself.
     #[command(subcommand, hide = true)]
@@ -156,6 +159,19 @@ enum DebugCommand {
     DefaultSettings,
     /// Capture the display under the cursor to a temp file and copy it.
     CaptureScreen,
+    /// Capture the focused window as Capture Window does: the raw PNG into
+    /// the data folder's captures, the framed one to --out (or a temp file)
+    /// and the clipboard.
+    CaptureWindow {
+        /// A `CGWindowID` from `ss debug windows` instead of the focused window.
+        #[arg(long)]
+        id: Option<u32>,
+        /// Seconds to wait first, to focus another window.
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
     /// List displays in top-left global points.
     Displays,
     /// List capturable windows front to back, the focused one and the one
@@ -263,6 +279,7 @@ fn main() -> Result<()> {
             load_failed,
             rail,
             drag,
+            image,
         } => {
             if !DEBUG_COMMANDS_ENABLED {
                 return Err(eyre!("previews are only available in debug builds"));
@@ -287,6 +304,7 @@ fn main() -> Result<()> {
                     load_failed,
                     rail,
                     drag,
+                    image,
                 },
             )
         }
@@ -301,6 +319,9 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 DebugCommand::CaptureScreen => debug::capture_screen(),
+                DebugCommand::CaptureWindow { id, delay, out } => {
+                    debug::capture_window(&paths, id, delay, out.as_deref())
+                }
                 DebugCommand::Displays => debug::displays(),
                 DebugCommand::Windows { all } => debug::windows(all),
                 DebugCommand::Ocr { png, compare } => debug::ocr(&png, compare.as_deref()),
