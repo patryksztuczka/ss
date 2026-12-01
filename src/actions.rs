@@ -25,6 +25,7 @@ use crate::screencapture::{self, CaptureError};
 use crate::settings::model::SettingsModel;
 use crate::settings::{AfterCapture, ShortcutAction};
 use crate::system::{self, ScreenAccess};
+use crate::window_list::WindowInfo;
 use crate::windows::preview::{self, PreviewHost, PreviewPayload};
 
 /// One recognition per capture, shared by the prefetch, Copy text and the editor.
@@ -40,8 +41,11 @@ pub enum Action {
     RecordScreen,
     StopRecording,
     OpenLast,
-    /// The capture HUD (#10).
+    /// The capture HUD (#10): opens it, or closes it when the shortcut is
+    /// pressed again.
     OpenHud,
+    /// The HUD shortcut was let go: hold, aim and release chooses.
+    HudShortcutReleased,
     /// Captures the focused window (#9).
     CaptureWindow,
     OpenFolder(Folder),
@@ -66,6 +70,19 @@ impl From<ShortcutAction> for Action {
             ShortcutAction::OpenLast => Self::OpenLast,
             ShortcutAction::CaptureHud => Self::OpenHud,
             ShortcutAction::CaptureWindow => Self::CaptureWindow,
+        }
+    }
+}
+
+impl Action {
+    /// What a global shortcut does when it goes down or up. Only the HUD
+    /// shortcut has a release.
+    pub fn for_shortcut(action: ShortcutAction, edge: crate::hotkeys::Edge) -> Option<Self> {
+        use crate::hotkeys::Edge;
+        match (action, edge) {
+            (_, Edge::Pressed) => Some(Self::from(action)),
+            (ShortcutAction::CaptureHud, Edge::Released) => Some(Self::HudShortcutReleased),
+            (_, Edge::Released) => None,
         }
     }
 }
@@ -136,7 +153,11 @@ pub fn recording_status(cx: &mut App) -> Entity<RecordingStatus> {
 }
 
 pub fn perform(action: Action, cx: &mut App) {
-    tracing::info!(?action, "action");
+    if action == Action::HudShortcutReleased {
+        tracing::debug!(?action, "action");
+    } else {
+        tracing::info!(?action, "action");
+    }
     match action {
         Action::CaptureArea => capture(None, cx),
         Action::CaptureScreen => match displays::under_cursor() {
@@ -148,9 +169,9 @@ pub fn perform(action: Action, cx: &mut App) {
         Action::RecordScreen => toggle_recording(false, cx),
         Action::StopRecording => stop_recording(cx),
         Action::OpenLast => open_last(cx),
-        // TODO(#10): open the capture HUD here.
-        Action::OpenHud => tracing::info!("the capture HUD is not implemented yet"),
-        Action::CaptureWindow => capture_window(cx),
+        Action::OpenHud => crate::windows::hud::toggle(cx),
+        Action::HudShortcutReleased => crate::windows::hud::shortcut_released(cx),
+        Action::CaptureWindow => capture_window(WindowTarget::Focused, cx),
         Action::OpenFolder(folder) => open_folder(folder, cx),
         Action::OpenOnboarding => crate::windows::onboarding::open_or_focus(cx),
         Action::OpenSettings => {
@@ -241,9 +262,19 @@ fn confirm_permission<T>(
     }
 }
 
-/// Captures the focused window, unframed, into the history, and puts it on
-/// the clipboard framed with the editor style. No focused window: logged.
-fn capture_window(cx: &mut App) {
+/// Which window [`capture_window`] captures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WindowTarget {
+    /// The focused window when the capture starts (the shortcut and the tray).
+    Focused,
+    /// A window someone already pointed at: the HUD's outlined window, or
+    /// the one Pick window (#11) chooses.
+    Chosen(WindowInfo),
+}
+
+/// Captures a window, unframed, into the history, and puts it on the
+/// clipboard framed with the editor style. No focused window: logged.
+pub fn capture_window(target: WindowTarget, cx: &mut App) {
     let actions = cx.global::<Actions>();
     let Some(busy) = BusyGuard::acquire(&actions.busy) else {
         tracing::debug!("a capture is already running");
@@ -255,7 +286,11 @@ fn capture_window(cx: &mut App) {
     let task = cx.background_spawn({
         let path = capture.path.clone();
         async move {
-            let Some(window) = crate::window_list::focused_window() else {
+            let window = match target {
+                WindowTarget::Focused => crate::window_list::focused_window(),
+                WindowTarget::Chosen(window) => Some(window),
+            };
+            let Some(window) = window else {
                 tracing::info!("no focused window to capture");
                 return Ok(None);
             };
@@ -473,6 +508,12 @@ impl PreviewHost for AppPreviewHost {
     fn copy_text(&self, id: &str, cx: &mut App) -> Task<Result<usize, SharedString>> {
         copy_text(id, cx)
     }
+}
+
+/// Whether a recording runs, so the HUD can say its record modes stop it.
+pub fn is_recording(cx: &App) -> bool {
+    cx.try_global::<Actions>()
+        .is_some_and(|actions| matches!(actions.recorder.state(), RecorderState::Recording { .. }))
 }
 
 /// Stops on the background executor; the finaliser does the rest.
@@ -709,6 +750,25 @@ mod tests {
         assert_eq!(
             Action::from(ShortcutAction::CaptureWindow),
             Action::CaptureWindow
+        );
+    }
+
+    #[test]
+    fn only_the_hud_shortcut_reports_its_release() {
+        use crate::hotkeys::Edge;
+        for action in ShortcutAction::ALL {
+            assert_eq!(
+                Action::for_shortcut(action, Edge::Pressed),
+                Some(Action::from(action))
+            );
+        }
+        assert_eq!(
+            Action::for_shortcut(ShortcutAction::CaptureHud, Edge::Released),
+            Some(Action::HudShortcutReleased)
+        );
+        assert_eq!(
+            Action::for_shortcut(ShortcutAction::CaptureArea, Edge::Released),
+            None
         );
     }
 }

@@ -41,6 +41,7 @@ const EVENT_NOT_HANDLED_ERR: OsStatus = -9874;
 const EVENT_HOT_KEY_EXISTS_ERR: OsStatus = -9878;
 const EVENT_CLASS_KEYBOARD: u32 = four_char_code(b"keyb");
 const EVENT_HOT_KEY_PRESSED: u32 = 5;
+const EVENT_HOT_KEY_RELEASED: u32 = 6;
 const EVENT_PARAM_DIRECT_OBJECT: u32 = four_char_code(b"----");
 const TYPE_EVENT_HOT_KEY_ID: u32 = four_char_code(b"hkid");
 const SIGNATURE: u32 = four_char_code(b"ssHK");
@@ -66,6 +67,7 @@ unsafe extern "C" {
         hot_key: *mut EventHotKeyRef,
     ) -> OsStatus;
     fn UnregisterEventHotKey(hot_key: EventHotKeyRef) -> OsStatus;
+    fn GetEventKind(event: EventRef) -> u32;
     fn GetEventParameter(
         event: EventRef,
         name: u32,
@@ -77,7 +79,16 @@ unsafe extern "C" {
     ) -> OsStatus;
 }
 
-type PressHandler = Box<dyn Fn(ShortcutAction)>;
+/// Whether a shortcut went down or came back up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Pressed,
+    /// Carbon reports this when the chord's key is let go. Only the capture
+    /// HUD uses it (hold the shortcut, aim, release).
+    Released,
+}
+
+type PressHandler = Box<dyn Fn(ShortcutAction, Edge)>;
 
 /// Owns the registered hotkeys and the Carbon handler. Main thread only;
 /// dropping it unregisters everything.
@@ -91,21 +102,23 @@ pub struct Hotkeys {
 
 impl Hotkeys {
     /// Installs the hotkey handler. `on_press` runs on the main thread from
-    /// the Carbon callback, so it should only hand the action off.
-    pub fn install(on_press: impl Fn(ShortcutAction) + 'static) -> Result<Self> {
+    /// the Carbon callback, for presses and releases, so it should only hand
+    /// the action off.
+    pub fn install(on_press: impl Fn(ShortcutAction, Edge) + 'static) -> Result<Self> {
         let on_press: *mut PressHandler = Box::into_raw(Box::new(Box::new(on_press)));
-        let spec = EventTypeSpec {
-            event_class: EVENT_CLASS_KEYBOARD,
-            event_kind: EVENT_HOT_KEY_PRESSED,
-        };
+        let specs =
+            [EVENT_HOT_KEY_PRESSED, EVENT_HOT_KEY_RELEASED].map(|event_kind| EventTypeSpec {
+                event_class: EVENT_CLASS_KEYBOARD,
+                event_kind,
+            });
         let mut handler = ptr::null_mut();
         // SAFETY: `on_press` stays alive until `Drop` removes the handler.
         let status = unsafe {
             InstallEventHandler(
                 GetApplicationEventTarget(),
                 handle_hot_key,
-                1,
-                &spec,
+                specs.len(),
+                specs.as_ptr(),
                 on_press.cast(),
                 &mut handler,
             )
@@ -264,9 +277,15 @@ extern "C" fn handle_hot_key(
     let Some(&action) = ShortcutAction::ALL.get(id.id as usize) else {
         return EVENT_NOT_HANDLED_ERR;
     };
+    // SAFETY: the handler only receives the keyboard events it was installed for.
+    let edge = match unsafe { GetEventKind(event) } {
+        EVENT_HOT_KEY_PRESSED => Edge::Pressed,
+        EVENT_HOT_KEY_RELEASED => Edge::Released,
+        _ => return EVENT_NOT_HANDLED_ERR,
+    };
     // SAFETY: `user_data` is the `PressHandler` owned by the live `Hotkeys`.
     let on_press = unsafe { &*(user_data as *const PressHandler) };
-    on_press(action);
+    on_press(action, edge);
     NO_ERR
 }
 

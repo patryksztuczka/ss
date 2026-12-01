@@ -83,6 +83,21 @@ pub(crate) const RISE_IN: Duration = Duration::from_millis(420);
 pub(crate) const SLIDE_IN: Duration = Duration::from_millis(520);
 pub(crate) const SLIDE_OUT: Duration = Duration::from_millis(260);
 pub(crate) const TOAST: Duration = Duration::from_millis(2200);
+/// A chosen overlay (the capture HUD) getting out of the way.
+pub(crate) const FADE_OUT: Duration = Duration::from_millis(140);
+
+// Glass (the capture HUD). The material itself is native (`NSGlassEffectView`);
+// these are what GPUI draws on it.
+/// The hub: a denser layer of frosted white over the disc.
+pub(crate) const GLASS_HUB_ALPHA: f32 = 0.62;
+/// The hovered segment: uniformly lighter, no border, no accent.
+pub(crate) const GLASS_HOVER_ALPHA: f32 = 0.5;
+/// The hairlines between segments (ink).
+pub(crate) const GLASS_DIVIDER_ALPHA: f32 = 0.1;
+/// Text and icons of a mode that cannot run.
+pub(crate) const DISABLED_ALPHA: f32 = 0.35;
+/// The soft halo around an accent outline.
+pub(crate) const ACCENT_GLOW_ALPHA: f32 = 0.22;
 
 pub(crate) fn alpha(hex: u32, alpha: f32) -> Rgba {
     Rgba {
@@ -292,36 +307,63 @@ pub(crate) fn kbd(text: impl Into<SharedString>) -> Div {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyCapSize {
+    /// The number under a HUD segment.
+    Mini,
+    /// The HUD legend.
+    Small,
     Medium,
     Large,
 }
 
 /// `<KeyCaps>`: one white cap per key, e.g. [⇧][⌘][4].
 pub(crate) fn key_caps(keys: &[String], cap_size: KeyCapSize) -> Div {
-    let (height, padding, text) = match cap_size {
-        KeyCapSize::Medium => (24.0, 6.0, TEXT_SM),
-        KeyCapSize::Large => (36.0, 8.0, TEXT_LG),
+    key_caps_scaled(keys, cap_size, 1.0)
+}
+
+/// [`key_caps`] drawn at `scale`, for content that scales in (the capture HUD).
+pub(crate) fn key_caps_scaled(keys: &[String], cap_size: KeyCapSize, scale: f32) -> Div {
+    let (height, padding, text, radius) = match cap_size {
+        KeyCapSize::Mini => (16.0, 4.0, TEXT_2XS, 4.0),
+        KeyCapSize::Small => (20.0, 5.0, TEXT_XS, RADIUS_MD),
+        KeyCapSize::Medium => (24.0, 6.0, TEXT_SM, RADIUS_MD),
+        KeyCapSize::Large => (36.0, 8.0, TEXT_LG, RADIUS_MD),
     };
+    let scaled = |value: f32| px(value * scale);
     div()
         .flex()
         .items_center()
-        .gap_1()
+        .gap(scaled(4.0))
         .children(keys.iter().map(|key| {
             div()
-                .h(px(height))
-                .min_w(px(height))
-                .px(px(padding))
+                .h(scaled(height))
+                .min_w(scaled(height))
+                .px(scaled(padding))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(RADIUS_MD))
+                .rounded(scaled(radius))
                 .bg(rgb(WHITE))
-                .shadow(vec![ring(0.14), drop_shadow(1.5, 0.0, 0.08)])
-                .text_size(px(text))
+                .shadow(vec![ring(0.14), drop_shadow(1.5 * scale, 0.0, 0.08)])
+                .text_size(scaled(text))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(INK))
                 .child(key.clone())
         }))
+}
+
+/// A key cap and what it does, e.g. [Esc] Exit.
+pub(crate) fn key_hint(key: impl Into<String>, label: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(key_caps(&[key.into()], KeyCapSize::Small))
+        .child(
+            div()
+                .text_size(px(TEXT_HINT))
+                .text_color(rgb(INK))
+                .child(label.into()),
+        )
 }
 
 /// `<Section>`: an uppercase label with an optional trailing aside; append
