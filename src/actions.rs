@@ -24,6 +24,7 @@ use crate::recorder::{Recorder, RecorderState};
 use crate::screencapture::{self, CaptureError};
 use crate::settings::model::SettingsModel;
 use crate::settings::{AfterCapture, ShortcutAction};
+use crate::system::{self, ScreenAccess};
 use crate::windows::preview::{self, PreviewHost, PreviewPayload};
 
 /// One recognition per capture, shared by the prefetch, Copy text and the editor.
@@ -181,8 +182,8 @@ fn capture(area: Option<Rect>, cx: &mut App) {
     let capture = actions.store.new_image();
     preview::hide(cx);
     let task = cx.background_spawn({
-        let capture = capture.clone();
-        async move { take_screenshot(&capture.path, area) }
+        let path = capture.path.clone();
+        async move { confirm_permission(take_screenshot(&path, area), system::screen_access) }
     });
     cx.spawn(async move |cx| {
         let result = task.await;
@@ -212,6 +213,23 @@ fn take_screenshot(path: &Path, area: Option<Rect>) -> Result<Option<Vec<u8>>, C
                 .map_err(|error| CaptureError::Failed(format!("Cannot read capture: {error}")))
         })
         .transpose()
+}
+
+/// A permission-looking failure counts only when a fresh probe agrees.
+/// Interactive screencapture also prints "could not create image from rect"
+/// when a selection yields no image; with access granted that is a cancel.
+/// `screen_access` blocks (it spawns a child), so this runs in the background.
+fn confirm_permission(
+    result: Result<Option<Vec<u8>>, CaptureError>,
+    screen_access: impl FnOnce() -> ScreenAccess,
+) -> Result<Option<Vec<u8>>, CaptureError> {
+    match result {
+        Err(CaptureError::Permission(detail)) if screen_access() == ScreenAccess::Granted => {
+            tracing::debug!(%detail, "no image although Screen Recording is granted");
+            Ok(None)
+        }
+        other => other,
+    }
 }
 
 fn after_image(capture: Capture, png: &[u8], cx: &mut App) {
@@ -546,6 +564,38 @@ mod tests {
         assert!(BusyGuard::acquire(&busy).is_none());
         drop(first);
         assert!(BusyGuard::acquire(&busy).is_some());
+    }
+
+    const NO_IMAGE: &str = "could not create image from rect";
+
+    fn permission_error() -> Result<Option<Vec<u8>>, CaptureError> {
+        Err(CaptureError::Permission(NO_IMAGE.into()))
+    }
+
+    #[test]
+    fn no_image_with_access_granted_is_a_cancelled_capture() {
+        let result = confirm_permission(permission_error(), || ScreenAccess::Granted);
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn no_image_with_access_denied_asks_for_permission() {
+        let result = confirm_permission(permission_error(), || ScreenAccess::Denied);
+        assert!(matches!(result, Err(CaptureError::Permission(detail)) if detail == NO_IMAGE));
+    }
+
+    #[test]
+    fn other_outcomes_skip_the_probe() {
+        let unprobed = || -> ScreenAccess { panic!("the probe must not run") };
+        assert!(matches!(
+            confirm_permission(Ok(Some(vec![1])), unprobed),
+            Ok(Some(png)) if png == [1]
+        ));
+        assert!(matches!(confirm_permission(Ok(None), unprobed), Ok(None)));
+        assert!(matches!(
+            confirm_permission(Err(CaptureError::Failed("invalid rect".into())), unprobed),
+            Err(CaptureError::Failed(_))
+        ));
     }
 
     #[test]
