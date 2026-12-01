@@ -92,10 +92,6 @@ impl CaptureStore {
         state.by_id.insert(capture.id.clone(), capture);
     }
 
-    #[allow(
-        dead_code,
-        reason = "preview and editor look captures up by id (M5/M6)"
-    )]
     pub fn get(&self, id: &str) -> Option<Capture> {
         self.state().by_id.get(id).cloned()
     }
@@ -107,6 +103,15 @@ impl CaptureStore {
             .as_ref()
             .and_then(|id| state.by_id.get(id))
             .cloned()
+    }
+
+    /// Every known capture, newest first, at most [`KEEP_IMAGES`]: the
+    /// screenshots on disk plus recordings made since launch.
+    pub fn history(&self) -> Vec<Capture> {
+        let mut captures: Vec<Capture> = self.state().by_id.values().cloned().collect();
+        captures.sort_by(|a, b| b.id.cmp(&a.id));
+        captures.truncate(KEEP_IMAGES);
+        captures
     }
 
     /// Deletes all but the newest [`KEEP_IMAGES`] screenshots and their OCR
@@ -157,7 +162,14 @@ pub fn new_id() -> String {
     format_id(millis, fastrand::u32(..36 * 36 * 36))
 }
 
-fn format_id(millis: u64, suffix: u32) -> String {
+/// When a capture was taken, from the epoch milliseconds in its id.
+pub fn id_time(id: &str) -> Option<jiff::Timestamp> {
+    let (time, _) = id.split_once('-')?;
+    let millis = u64::from_str_radix(time, 36).ok()?;
+    jiff::Timestamp::from_millisecond(i64::try_from(millis).ok()?).ok()
+}
+
+pub(crate) fn format_id(millis: u64, suffix: u32) -> String {
     format!("{}-{:0>3}", base36(millis), base36(u64::from(suffix)))
 }
 
@@ -211,6 +223,37 @@ mod tests {
         let id = new_id();
         let (time, suffix) = id.split_once('-').unwrap();
         assert!(time.len() >= 8 && suffix.len() == 3, "{id}");
+    }
+
+    #[test]
+    fn ids_carry_their_capture_time() {
+        assert_eq!(
+            id_time("mv5myi9j-gxv").map(|time| time.as_millisecond()),
+            Some(1_791_832_754_935)
+        );
+        assert_eq!(id_time(&format_id(42, 7)).unwrap().as_millisecond(), 42);
+        assert_eq!(id_time("preview"), None);
+        assert_eq!(id_time("not base36!-abc"), None);
+    }
+
+    #[test]
+    fn history_lists_newest_first_including_recordings() {
+        let directory = tempfile::tempdir().unwrap();
+        for index in 0..62 {
+            touch(directory.path(), &format!("id{index:03}-000.png"));
+        }
+        let store = CaptureStore::open(directory.path().to_path_buf()).unwrap();
+        let recording = Capture {
+            id: "id999-000".into(),
+            kind: CaptureKind::Video,
+            path: directory.path().join("Recording.mov"),
+        };
+        store.register(recording.clone());
+        let history = store.history();
+        assert_eq!(history.len(), KEEP_IMAGES);
+        assert_eq!(history[0], recording);
+        assert_eq!(history[1].id, "id061-000");
+        assert_eq!(history.last().unwrap().id, "id003-000");
     }
 
     #[test]

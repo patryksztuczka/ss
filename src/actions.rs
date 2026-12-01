@@ -245,13 +245,17 @@ fn confirm_permission(
 fn after_image(capture: Capture, png: &[u8], cx: &mut App) {
     let store = cx.global::<Actions>().store.clone();
     store.register(capture.clone());
-    cx.background_spawn({
+    crate::windows::editor::history_changed(cx);
+    let prune = cx.background_spawn({
         let store = store.clone();
-        async move {
-            if let Err(error) = store.prune() {
-                tracing::warn!(%error, "could not prune capture history");
-            }
+        async move { store.prune() }
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| match prune.await {
+        Ok(0) => {}
+        Ok(_) => {
+            let _ = cx.update(crate::windows::editor::history_changed);
         }
+        Err(error) => tracing::warn!(%error, "could not prune capture history"),
     })
     .detach();
     if let Err(error) = crate::clipboard::write_png(png) {
@@ -314,6 +318,11 @@ pub fn open_editor(id: &str, cx: &mut App) {
         }
         CaptureKind::Video => reveal(&capture.path),
     }
+}
+
+/// Recent captures, newest first, for the editor's rail.
+pub fn history(cx: &App) -> Vec<Capture> {
+    cx.global::<Actions>().store.history()
 }
 
 /// Recognises a capture's text once; concurrent callers share the work.
@@ -473,6 +482,7 @@ fn start_recording(rect: Rect, cx: &mut App) {
                 && finished.produced_file
             {
                 store.register(finished.capture.clone());
+                crate::windows::editor::history_changed(cx);
                 after_recording(finished.capture, rect, cx);
             }
         });

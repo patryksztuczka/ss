@@ -60,7 +60,7 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
 - `js_sort`: V8's `Array.prototype.sort` (TimSort), so OCR line order matches
   Electron with its non-transitive comparator.
 - `thumbnail`: preview thumbnails and the drag image (`image` crate) as GPUI
-  `RenderImage`s; video posters via QuickLook.
+  `RenderImage`s; video posters via QuickLook and lengths from `mvhd`.
 - `drag`: dragging a capture file out via an AppKit `NSDraggingSource`.
 - `backgrounds`, `compose`: the editor compositor on tiny-skia (layout,
   gradients, rounded card, Gaussian-approximated shadow, edge colour, PNG
@@ -76,6 +76,9 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
 - `windows::settings`, `windows::onboarding`, `windows::preview`,
   `windows::editor`: the Settings window, the setup guide, the floating
   capture preview and the editor (one window per capture).
+- `windows::editor::rail`: the editor's recent captures rail (grouping by
+  day, thumbnails, the selection ring); ⌘B and `editorRail` in
+  `settings.json` show or hide it.
 - `preview`: `ss preview settings|onboarding`, fixture windows for UI work.
 - `debug`: `ss debug …` tools, debug builds only.
 - `recorder`: one recording at a time over `screencapture -v` (stdin held
@@ -168,6 +171,7 @@ cargo run -- debug collage a.png b.png c.png --layout 1+2 --out /tmp/collage.png
 cargo run -- debug record-screen --seconds 3 --out /tmp/test.mov   # delete afterwards
 cargo run -- debug poster /tmp/test.mov --out /tmp/poster.png
 scripts/capture-preview.sh /tmp/ss-editor.png editor --highlight
+scripts/capture-preview.sh /tmp/ss-editor-rail.png editor --rail
 scripts/bundle.sh   # target/release/ss.app and the DMG
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
