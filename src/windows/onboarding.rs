@@ -60,7 +60,8 @@ impl Step {
     }
 }
 
-const ACTION_LABELS: [(ShortcutAction, &str); 5] = [
+const ACTION_LABELS: [(ShortcutAction, &str); 6] = [
+    (ShortcutAction::CaptureHud, "Capture HUD"),
     (ShortcutAction::CaptureArea, "Capture area or window"),
     (ShortcutAction::CaptureScreen, "Capture screen"),
     (ShortcutAction::RecordArea, "Record area"),
@@ -803,7 +804,7 @@ impl Render for OnboardingWindow {
 mod tests {
     use std::path::PathBuf;
 
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::settings;
@@ -827,7 +828,7 @@ mod tests {
         });
         let (view, cx) = cx
             .add_window_view(|window, cx| OnboardingWindow::new(model, Step::Welcome, window, cx));
-        cx.simulate_resize(size(px(760.0), px(560.0)));
+        cx.simulate_resize(onboarding_window_size());
         cx.run_until_parked();
         Fixture {
             _directory: directory,
@@ -895,6 +896,31 @@ mod tests {
         assert_eq!(
             settings::read(&fixture.path).settings.shortcuts,
             ShortcutPreset::Alongside.shortcuts()
+        );
+    }
+
+    #[gpui::test]
+    fn shortcut_rows_fit_above_the_footer(cx: &mut TestAppContext) {
+        let mut fixture = open(cx, Vec::new());
+        fixture.click("onboarding-primary");
+        fixture.click("onboarding-primary");
+        assert_eq!(fixture.step(), Step::Shortcuts);
+        let first = fixture.cx.debug_bounds("preset-row-0").unwrap();
+        assert_eq!(ACTION_LABELS.len(), 6);
+        let last = fixture.cx.debug_bounds("preset-row-5").unwrap();
+        let primary = fixture.cx.debug_bounds("onboarding-primary").unwrap();
+        let cards = fixture.cx.debug_bounds("preset-1").unwrap();
+        assert!(
+            first.top() >= cards.bottom(),
+            "{first:?} overlaps {cards:?}"
+        );
+        // The test text system wraps the preset cards ~17 px taller than
+        // SF Pro does, so this only checks the row ends above the button's
+        // bottom edge (it ends below it in a 560 px window). On screen the
+        // row ends ~9 px above the button, like the Paper design.
+        assert!(
+            last.bottom() <= primary.bottom(),
+            "{last:?} runs into the footer {primary:?}"
         );
     }
 

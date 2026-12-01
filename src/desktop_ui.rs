@@ -746,8 +746,9 @@ pub(crate) fn settings_window_size() -> Size<Pixels> {
     size(px(560.0), px(760.0))
 }
 
+/// 600 tall so the shortcuts step fits six 36 px rows above the footer.
 pub(crate) fn onboarding_window_size() -> Size<Pixels> {
-    size(px(760.0), px(560.0))
+    size(px(760.0), px(600.0))
 }
 
 /// Copy where `**`-delimited spans are bold ink, as in `<b className="…">`.
