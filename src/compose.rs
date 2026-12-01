@@ -101,6 +101,8 @@ pub struct Source {
     rgba: RgbaImage,
     /// Premultiplied; level 0 is full size, each next level half the last.
     levels: Vec<Pixmap>,
+    /// See [`has_own_shape`](Self::has_own_shape).
+    own_shape: bool,
 }
 
 impl Source {
@@ -125,7 +127,12 @@ impl Source {
             let next = half_size(last);
             levels.push(next);
         }
-        Self { rgba, levels }
+        let own_shape = has_transparent_corners(&rgba);
+        Self {
+            rgba,
+            levels,
+            own_shape,
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -140,6 +147,34 @@ impl Source {
     pub fn rgba(&self) -> &RgbaImage {
         &self.rgba
     }
+
+    /// Whether the source brings its own silhouette: window corners, fully
+    /// transparent [`CORNER_DEPTH`] px in along each diagonal, as in a window
+    /// captured with `screencapture -o`. Such a source is never clipped to the
+    /// card's Radius, so with no inset the card, and its shadow, take the
+    /// source's alpha shape.
+    pub fn has_own_shape(&self) -> bool {
+        self.own_shape
+    }
+}
+
+/// How far in along the diagonal a corner must be transparent to count as a
+/// window corner: macOS windows round theirs by 10 pt or more (≥ 2.9 px of
+/// diagonal at 1×). Smaller nicks, like the ~2 px corners of the Electron
+/// reference source, are ordinary content and are clipped as Electron does.
+pub const CORNER_DEPTH: u32 = 3;
+
+fn has_transparent_corners(rgba: &RgbaImage) -> bool {
+    let (width, height) = rgba.dimensions();
+    if width < CORNER_DEPTH * 2 || height < CORNER_DEPTH * 2 {
+        return false;
+    }
+    (0..CORNER_DEPTH).all(|step| {
+        let (right, bottom) = (width - 1 - step, height - 1 - step);
+        [(step, step), (right, step), (step, bottom), (right, bottom)]
+            .iter()
+            .all(|&(x, y)| rgba.get_pixel(x, y).0[3] == 0)
+    })
 }
 
 fn to_srgb(rgba: &mut RgbaImage, icc: &[u8]) {
@@ -264,7 +299,15 @@ pub fn render(source: &Source, style: &EditorStyle, inset_color: [u8; 3], scale:
             card.fill_rect(area, &paint, Transform::identity(), Some(&clip));
         }
     }
-    draw_source(&mut card, source, layout.inset as f64 * scale, scale, &clip);
+    // A source with its own shape keeps it: the Radius clip would cut into it.
+    let source_clip = (!source.has_own_shape()).then_some(&clip);
+    draw_source(
+        &mut card,
+        source,
+        layout.inset as f64 * scale,
+        scale,
+        source_clip,
+    );
 
     let card_x = layout.card.x as f64 * scale;
     let card_y = layout.card.y as f64 * scale;
@@ -288,7 +331,7 @@ pub fn render(source: &Source, style: &EditorStyle, inset_color: [u8; 3], scale:
 }
 
 /// `drawImage(source, inset, inset, w, h)` with high-quality filtering.
-fn draw_source(card: &mut Pixmap, source: &Source, offset: f64, scale: f64, clip: &Mask) {
+fn draw_source(card: &mut Pixmap, source: &Source, offset: f64, scale: f64, clip: Option<&Mask>) {
     if scale >= 1.0 {
         card.draw_pixmap(
             offset.round() as i32,
@@ -296,7 +339,7 @@ fn draw_source(card: &mut Pixmap, source: &Source, offset: f64, scale: f64, clip
             source.levels[0].as_ref(),
             &PixmapPaint::default(),
             Transform::identity(),
-            Some(clip),
+            clip,
         );
         return;
     }
@@ -312,14 +355,7 @@ fn draw_source(card: &mut Pixmap, source: &Source, offset: f64, scale: f64, clip
     };
     let transform =
         Transform::from_scale(factor, factor).post_translate(offset as f32, offset as f32);
-    card.draw_pixmap(
-        0,
-        0,
-        source.levels[level].as_ref(),
-        &paint,
-        transform,
-        Some(clip),
-    );
+    card.draw_pixmap(0, 0, source.levels[level].as_ref(), &paint, transform, clip);
 }
 
 fn draw_at(canvas: &mut Pixmap, pixmap: &Pixmap, x: f64, y: f64) {
@@ -491,6 +527,13 @@ fn bilinear(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     })
 }
 
+/// Decodes a capture and exports it framed with `style`, the inset taking the
+/// capture's edge colour as the editor does. Blocking.
+pub fn frame_png(png: &[u8], style: &EditorStyle) -> Result<Vec<u8>> {
+    let source = Source::from_png(png)?;
+    export_png(&source, style, detect_edge_color(&source))
+}
+
 /// `exportPng`: the full-resolution composition.
 pub fn export_png(source: &Source, style: &EditorStyle, inset_color: [u8; 3]) -> Result<Vec<u8>> {
     render(source, style, inset_color, 1.0)
@@ -656,6 +699,109 @@ mod tests {
                 js_round(layout.width as f64 * 0.25) as u32,
                 js_round(layout.height as f64 * 0.25) as u32
             )
+        );
+    }
+
+    /// A window as `screencapture -o` writes it: opaque, with fully
+    /// transparent rounded corners of `corner` px.
+    fn window(width: u32, height: u32, corner: f64) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let cx = px.clamp(corner, f64::from(width) - corner);
+            let cy = py.clamp(corner, f64::from(height) - corner);
+            let inside = (px - cx).hypot(py - cy) <= corner;
+            image::Rgba([40, 90, 160, if inside { 255 } else { 0 }])
+        })
+    }
+
+    #[test]
+    fn only_transparent_corners_give_a_source_its_own_shape() {
+        assert!(Source::from_rgba(window(120, 80, 12.0)).has_own_shape());
+        let opaque = RgbaImage::from_pixel(120, 80, image::Rgba([1, 2, 3, 255]));
+        assert!(!Source::from_rgba(opaque.clone()).has_own_shape());
+        let mut one_corner = opaque;
+        one_corner.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        assert!(!Source::from_rgba(one_corner).has_own_shape());
+        // A 2 px nick is content, not a window corner.
+        assert!(!Source::from_rgba(window(120, 80, 2.0)).has_own_shape());
+        // The Electron reference source has such nicks: its goldens show
+        // them clipped to the Radius, and they still are.
+        let reference = Source::from_png(&fixture("source.png")).unwrap();
+        assert_eq!(reference.rgba().get_pixel(0, 0).0[3], 0);
+        assert!(!reference.has_own_shape());
+    }
+
+    #[test]
+    fn transparent_corners_survive_the_radius() {
+        // A 12 px window corner under a 100 % Radius (≈ 15.6 px here), which
+        // would cut into it if the source were clipped.
+        let rgba = window(400, 300, 12.0);
+        let source = Source::from_rgba(rgba.clone());
+        let style = EditorStyle {
+            background: BackgroundId::None,
+            shadow: 0.0,
+            radius: 100.0,
+            ..style()
+        };
+        let layout = compute_layout(&style, 400, 300);
+        assert!(layout.radius > 15.0);
+        let export = image::load_from_memory(&export_png(&source, &style, [255; 3]).unwrap())
+            .unwrap()
+            .into_rgba8();
+        let crop = image::imageops::crop_imm(
+            &export,
+            layout.image.x as u32,
+            layout.image.y as u32,
+            400,
+            300,
+        )
+        .to_image();
+        let (mean, worst) = difference(&crop, &rgba);
+        assert!(mean == 0.0 && worst == 0, "mean {mean}, max {worst}");
+
+        // The editor's raster keeps them too.
+        let preview = render_preview(&source, &style, [255; 3], 0.5);
+        let (x, y) = (layout.image.x as u32 / 2, layout.image.y as u32 / 2);
+        assert!(preview.get_pixel(x, y).0[3] < 8, "corner covered");
+        assert_eq!(preview.get_pixel(x + 100, y + 75).0[3], 255);
+    }
+
+    #[test]
+    fn transparent_corners_cast_no_square_shadow() {
+        // Radius 0 would square the card of an opaque source.
+        let style = EditorStyle {
+            background: BackgroundId::None,
+            radius: 0.0,
+            shadow: 100.0,
+            ..style()
+        };
+        let render = |rgba| render(&Source::from_rgba(rgba), &style, [255; 3], 1.0);
+        let rounded = render(window(400, 300, 40.0));
+        let square = render(RgbaImage::from_pixel(
+            400,
+            300,
+            image::Rgba([40, 90, 160, 255]),
+        ));
+        let layout = compute_layout(&style, 400, 300);
+        let (left, top) = (layout.image.x as u32, layout.image.y as u32);
+        let alpha = |pixmap: &Pixmap, x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha();
+        // Inside the window's corner cut-out: only a soft shadow, no card.
+        let corner = (left + 399, top + 299);
+        assert_eq!(alpha(&square, corner.0, corner.1), 255);
+        assert!(alpha(&rounded, corner.0, corner.1) < 200);
+        // Just past the corner the shadow follows the rounded silhouette.
+        let beyond = (left + 405, top + 305);
+        assert!(
+            alpha(&rounded, beyond.0, beyond.1) + 10 < alpha(&square, beyond.0, beyond.1),
+            "rounded {} vs square {}",
+            alpha(&rounded, beyond.0, beyond.1),
+            alpha(&square, beyond.0, beyond.1)
+        );
+        // Along the edges both cast the same shadow.
+        let below = (left + 200, top + 305);
+        assert_eq!(
+            alpha(&rounded, below.0, below.1),
+            alpha(&square, below.0, below.1)
         );
     }
 
