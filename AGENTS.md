@@ -35,6 +35,11 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   permission-error detection (blocking; background executor only).
 - `displays`: NSScreen → top-left global points (Electron's `bounds` /
   `workArea`), display under the cursor.
+- `window_list`: capturable windows (`CGWindowListCopyWindowInfo`, front to
+  back, in `displays`' top-left global points), the focused window
+  (`NSWorkspace.frontmostApplication`, never ss) and the window under a
+  point. Filtering, focus and hit-testing are pure over `WindowInfo`; take one
+  `Snapshot` per overlay and hit-test it, never CoreGraphics per mouse move.
 - `clipboard`: exact PNG bytes as `public.png`, text via arboard, file URLs.
 - `actions`: what shortcuts, the tray and windows trigger; one capture at a
   time.
@@ -147,6 +152,7 @@ All cargo commands need `export PATH="$HOME/.cargo/bin:$PATH"`.
 cargo run -- status
 SS_APPLICATION_SUPPORT_DIR=$(mktemp -d) cargo run -- app
 cargo run -- debug displays
+cargo run -- debug windows --all
 cargo run -- debug capture-screen
 cargo run -- debug parse-accelerator "Shift+Command+4"
 cargo run -- debug setup-state

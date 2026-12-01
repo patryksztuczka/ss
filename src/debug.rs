@@ -55,6 +55,126 @@ pub fn displays() -> Result<()> {
     Ok(())
 }
 
+/// Lists capturable windows front to back, marking the focused one and the
+/// one under the pointer, and checks that CoreGraphics and `displays` agree
+/// on the coordinate space. `all` also lists rejected layer-0 windows (such
+/// as minimised ones) with the reason, and counts the rest.
+pub fn windows(all: bool) -> Result<()> {
+    use crate::window_list::{self, WindowInfo};
+    use objc2_core_graphics::{CGDisplayBounds, CGWindowListOption};
+
+    let screens = displays::all()?;
+    for (index, display) in screens.iter().enumerate() {
+        let cg = CGDisplayBounds(display.number);
+        let cg = Rect::new(cg.origin.x, cg.origin.y, cg.size.width, cg.size.height);
+        let verdict = if cg == display.bounds {
+            "matches"
+        } else {
+            "DIFFERS"
+        };
+        println!(
+            "display {index} {}: CGDisplayBounds {verdict}",
+            rect(display.bounds)
+        );
+    }
+
+    let display_of = |window: &WindowInfo| {
+        let bounds = window.bounds;
+        let nearest = displays::nearest(
+            &screens,
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        );
+        screens
+            .iter()
+            .position(|display| Some(*display) == nearest)
+            .map_or_else(|| "?".to_string(), |index| index.to_string())
+    };
+    let describe = |window: &WindowInfo| {
+        let title = if window.title.is_empty() {
+            "(no title)".to_string()
+        } else {
+            format!("{:?}", window.title)
+        };
+        format!(
+            "{} (pid {}) {title}\n      id {} · display {} · {}",
+            window.app_name,
+            window.pid,
+            window.id,
+            display_of(window),
+            rect(window.bounds)
+        )
+    };
+    let describe_or_none = |window: Option<WindowInfo>| {
+        window.map_or_else(|| "No window".to_string(), |window| describe(&window))
+    };
+
+    let (x, y) = displays::cursor()?;
+    println!();
+    println!(
+        "frontmost regular app pid: {}",
+        window_list::frontmost_pid().map_or_else(|| "none".to_string(), |pid| pid.to_string())
+    );
+    println!(
+        "focused_window(): {}",
+        describe_or_none(window_list::focused_window())
+    );
+    println!("pointer:          x {x} y {y}");
+    println!(
+        "window_at():      {}",
+        describe_or_none(window_list::window_at(x, y))
+    );
+
+    let snapshot = window_list::snapshot();
+    let under = snapshot.at(x, y).map(|window| window.id);
+    println!();
+    println!(
+        "{} capturable windows, front to back:",
+        snapshot.windows.len()
+    );
+    for (index, window) in snapshot.windows.iter().enumerate() {
+        let mut marks = Vec::new();
+        if snapshot.focused_id == Some(window.id) {
+            marks.push("focused");
+        }
+        if under == Some(window.id) {
+            marks.push("← pointer");
+        }
+        let marks = if marks.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", marks.join(", "))
+        };
+        println!("  {index:>2}. {}{marks}", describe(window));
+    }
+
+    if all {
+        let own = window_list::own_pid();
+        let mut others = std::collections::BTreeMap::<&str, usize>::new();
+        println!();
+        println!("rejected layer-0 windows:");
+        for raw in window_list::raw_windows(CGWindowListOption::ExcludeDesktopElements) {
+            let Some(reason) = window_list::rejection(&raw, own) else {
+                continue;
+            };
+            if raw.layer == 0 {
+                println!(
+                    "  - {} (alpha {}): {}",
+                    reason.as_str(),
+                    raw.alpha,
+                    describe(&raw.window)
+                );
+            } else {
+                *others.entry(reason.as_str()).or_default() += 1;
+            }
+        }
+        for (reason, count) in others {
+            println!("  + {count} other windows: {reason}");
+        }
+    }
+    Ok(())
+}
+
 pub fn setup_state() {
     let state = crate::system::setup_state();
     println!(

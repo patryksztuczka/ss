@@ -22,7 +22,8 @@ impl Rect {
         }
     }
 
-    fn contains(&self, x: f64, y: f64) -> bool {
+    /// Whether the point is inside; the right and bottom edges are outside.
+    pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
 
@@ -102,10 +103,20 @@ pub fn all() -> Result<Vec<Display>> {
 pub fn under_cursor() -> Result<Display> {
     let screens = cocoa_screens()?;
     let displays = from_cocoa(&screens);
-    let primary_height = screens[0].frame.height;
+    let (x, y) = cursor_in(screens[0].frame.height);
+    nearest(&displays, x, y).ok_or_else(|| eyre!("no displays are connected"))
+}
+
+/// The mouse pointer in top-left global points. Must run on the main thread.
+#[cfg(target_os = "macos")]
+pub fn cursor() -> Result<(f64, f64)> {
+    Ok(cursor_in(primary_height()?))
+}
+
+#[cfg(target_os = "macos")]
+fn cursor_in(primary_height: f64) -> (f64, f64) {
     let mouse = objc2_app_kit::NSEvent::mouseLocation();
-    nearest(&displays, mouse.x, primary_height - mouse.y)
-        .ok_or_else(|| eyre!("no displays are connected"))
+    (mouse.x, primary_height - mouse.y)
 }
 
 /// Height of the primary display, the axis Cocoa and top-left coordinates
