@@ -13,7 +13,7 @@ use gpui::{App, Application, AsyncApp, SharedString, Task};
 use objc2_app_kit::{NSApplication, NSFloatingWindowLevel};
 use objc2_foundation::MainThreadMarker;
 
-use crate::capture_store::CaptureKind;
+use crate::capture_store::{Capture, CaptureKind};
 use crate::paths::Paths;
 use crate::settings::ShortcutAction;
 use crate::settings::model::SettingsModel;
@@ -77,6 +77,8 @@ pub struct Options {
     pub loading: bool,
     /// Editor: show the "no longer available" state.
     pub load_failed: bool,
+    /// Editor: the recent captures rail, with fixture captures.
+    pub rail: bool,
     /// Region: "x,y,w,h" of a selection in progress.
     pub drag: Option<String>,
 }
@@ -265,10 +267,22 @@ fn open_editor(options: &Options, cx: &mut App) -> Result<()> {
         let inset = crate::compose::detect_edge_color(&source);
         Load::Ready(std::sync::Arc::new(source), inset)
     };
-    let handle = editor::open("preview", load, Rc::new(PreviewEditorHost), false, cx)
+    let history = if options.rail {
+        rail_history()
+    } else {
+        Vec::new()
+    };
+    let id = history
+        .first()
+        .map_or_else(|| "preview".to_string(), |capture| capture.id.clone());
+    let rail = options.rail;
+    let handle = editor::open(&id, load, Rc::new(PreviewEditorHost { history }), false, cx)
         .map_err(|error| eyre!("{error}"))?;
     handle
-        .update(cx, |view, _, cx| view.set_style(style, cx))
+        .update(cx, |view, _, cx| {
+            view.set_style(style, cx);
+            view.set_rail(rail, cx);
+        })
         .map_err(|error| eyre!("{error}"))?;
     let (highlight, select) = (options.highlight, options.select);
     // OCR arrives on the next tick; select once it has.
@@ -284,8 +298,39 @@ fn open_editor(options: &Options, cx: &mut App) -> Result<()> {
     Ok(())
 }
 
+/// Fixture captures for the rail: today, yesterday and earlier, with a
+/// recording third. The first is the welcome screenshot the editor shows.
+fn rail_history() -> Vec<Capture> {
+    let now = jiff::Timestamp::now();
+    let entries: [(&str, i64, CaptureKind); 9] = [
+        ("ocr-welcome.png", 12, CaptureKind::Image),
+        ("compose/case-1.png", 23, CaptureKind::Image),
+        ("recording.mov", 36, CaptureKind::Video),
+        ("compose/source.png", 61, CaptureKind::Image),
+        ("compose/case-4.png", 24 * 60 + 15, CaptureKind::Image),
+        ("compose/case-0.png", 24 * 60 + 140, CaptureKind::Image),
+        ("compose/case-2.png", 3 * 24 * 60, CaptureKind::Image),
+        ("compose/case-5.png", 3 * 24 * 60 + 95, CaptureKind::Image),
+        ("compose/case-3.png", 3 * 24 * 60 + 180, CaptureKind::Image),
+    ];
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, minutes_ago, kind))| {
+            let taken = now - jiff::SignedDuration::from_mins(minutes_ago);
+            Capture {
+                id: crate::capture_store::format_id(taken.as_millisecond() as u64, index as u32),
+                kind,
+                path: fixture(name),
+            }
+        })
+        .collect()
+}
+
 /// The editor's side effects only log; OCR comes from the fixture.
-struct PreviewEditorHost;
+struct PreviewEditorHost {
+    history: Vec<Capture>,
+}
 
 impl crate::windows::editor::EditorHost for PreviewEditorHost {
     fn write_png(&self, png: &[u8]) -> std::result::Result<(), String> {
@@ -317,6 +362,22 @@ impl crate::windows::editor::EditorHost for PreviewEditorHost {
             .map(std::sync::Arc::new)
             .ok_or_else(|| SharedString::from("fixture OCR is missing"));
         Task::ready(layout)
+    }
+
+    fn history(&self, _: &App) -> Vec<Capture> {
+        self.history.clone()
+    }
+
+    fn load(&self, capture: &Capture) -> crate::windows::editor::Load {
+        crate::windows::editor::Load::Path(capture.path.clone())
+    }
+
+    fn reveal(&self, path: &Path) {
+        tracing::info!(path = %path.display(), "preview: open recording");
+    }
+
+    fn save_rail(&self, shown: bool, _: &mut App) {
+        tracing::info!(shown, "preview: save rail");
     }
 }
 

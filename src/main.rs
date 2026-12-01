@@ -123,6 +123,9 @@ enum Command {
         /// Editor: show the "no longer available" state.
         #[arg(long = "failed-load")]
         load_failed: bool,
+        /// Editor: show the recent captures rail with fixture captures.
+        #[arg(long)]
+        rail: bool,
         /// Region: a selection in progress, as "x,y,w,h" in points.
         #[arg(long)]
         drag: Option<String>,
@@ -234,6 +237,7 @@ fn main() -> Result<()> {
             select,
             loading,
             load_failed,
+            rail,
             drag,
         } => {
             if !DEBUG_COMMANDS_ENABLED {
@@ -257,6 +261,7 @@ fn main() -> Result<()> {
                     select,
                     loading,
                     load_failed,
+                    rail,
                     drag,
                 },
             )

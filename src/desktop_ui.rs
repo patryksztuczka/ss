@@ -69,6 +69,7 @@ pub(crate) const SWITCH_WIDTH: f32 = 38.0;
 pub(crate) const SWITCH_HEIGHT: f32 = 22.0;
 const SWITCH_KNOB: f32 = 18.0;
 pub(crate) const TITLEBAR_HEIGHT: f32 = 48.0;
+pub(crate) const TOOLBAR_TOGGLE_HEIGHT: f32 = 28.0;
 pub(crate) const CONTENT_PADDING: f32 = 28.0;
 pub(crate) const SECTION_GAP: f32 = 28.0;
 const SECTION_INNER_GAP: f32 = 10.0;
@@ -359,6 +360,54 @@ pub(crate) fn card_shadows(selected: bool) -> Vec<BoxShadow> {
     } else {
         vec![ring(0.08), drop_shadow(1.0, 2.0, 0.03)]
     }
+}
+
+/// A thumbnail's outline: a hairline, or when `selected` the 2 pt accent
+/// ring with a 2 pt gap of `gap` colour, like the selected background swatch.
+pub(crate) fn thumbnail_ring(selected: bool, gap: u32) -> Vec<BoxShadow> {
+    if selected {
+        vec![
+            BoxShadow {
+                color: rgb(gap).into(),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(2.0),
+            },
+            BoxShadow {
+                color: rgb(ACCENT).into(),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(4.0),
+            },
+        ]
+    } else {
+        vec![ring(0.14)]
+    }
+}
+
+/// A titlebar toggle: an SF Symbol and its shortcut on a faint chip while on.
+pub(crate) fn titlebar_toggle(
+    id: impl Into<ElementId>,
+    symbol: &'static str,
+    shortcut: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(TOOLBAR_TOGGLE_HEIGHT))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(7.0))
+        .when(on, |toggle| toggle.bg(alpha(0x000000, 0.043)))
+        .hover(|toggle| toggle.bg(alpha(0x000000, 0.07)))
+        .child(
+            gpui_symbols::Icon::new(symbol)
+                .size(px(14.0))
+                .color(rgb(INK_SOFT)),
+        )
+        .child(kbd(shortcut).font_weight(FontWeight::MEDIUM))
 }
 
 /// The white rounded card behind grouped rows.
