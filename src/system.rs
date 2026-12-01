@@ -161,8 +161,32 @@ pub fn screen_access() -> ScreenAccess {
 
 /// Shows the macOS prompt (first time only). A timeout counts as denied;
 /// the caller then opens System Settings.
+///
+/// macOS ties the permission to the build that was granted it, and an ad-hoc
+/// signed update is a new app. System Settings still shows the old build's
+/// switch as on, though, and no prompt appears while that entry exists. So a
+/// bundled app that is denied drops its entry first: the prompt appears and
+/// the switch it adds belongs to this build.
 pub fn request_screen_access() -> ScreenAccess {
+    if is_bundled() && screen_access() == ScreenAccess::Denied {
+        reset_screen_access();
+    }
     run_probe(true, REQUEST_TIMEOUT).unwrap_or(ScreenAccess::Denied)
+}
+
+/// Removes ss from the Screen Recording list.
+fn reset_screen_access() {
+    let status = Command::new("/usr/bin/tccutil")
+        .args(["reset", "ScreenCapture", BUNDLE_ID])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => tracing::info!("reset the Screen Recording entry"),
+        Ok(status) => tracing::warn!(%status, "tccutil could not reset Screen Recording"),
+        Err(error) => tracing::warn!(%error, "could not run tccutil"),
+    }
 }
 
 /// The in-process check behind `ss internal screen-access [--request]`.

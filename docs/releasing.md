@@ -47,7 +47,9 @@ downloaded copy macOS refuses to open it. Either:
 - open System Settings → Privacy & Security and click **Open Anyway** next to the ss message, or
 - run `xattr -dr com.apple.quarantine /Applications/ss.app`.
 
-Each new build has a different ad-hoc signature, so macOS may treat an update as a new app for
-Screen Recording. If captures fail after updating, remove ss from System Settings → Privacy &
-Security → Screen & System Audio Recording and allow it again. Developer ID signing fixes both
-and is the next step when it's worth it.
+Each new build has a different ad-hoc signature, so macOS treats an update as a new app for
+Screen Recording, while System Settings still shows the old build's switch as on. When a capture
+fails after updating, the setup guide opens; its Grant button removes the stale entry and asks
+again (ss 0.1.2 and later). On older builds, remove ss from System Settings → Privacy & Security →
+Screen & System Audio Recording and allow it again. Developer ID signing fixes both and is the
+next step when it's worth it.

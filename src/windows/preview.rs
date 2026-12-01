@@ -36,7 +36,6 @@ const SCREEN_INSET: f64 = 6.0;
 const VISIBLE_FOR: Duration = Duration::from_millis(6000);
 const DRAG_THRESHOLD: f32 = 3.0;
 const HOVER_TRANSITION: Duration = Duration::from_millis(300);
-const SCALE_TRANSITION: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct PreviewPayload {
@@ -285,14 +284,22 @@ impl PreviewView {
         let hovered = self.hovered;
         let epoch = self.hover_epoch;
 
+        // GPUI clips overflow to a rectangle, not to the card's rounded
+        // corners, so the image rounds its own. Electron's hover zoom
+        // (`group-hover:scale-[1.02]`) is left out: an image larger than the
+        // card would show its corners past the card's.
+        let image = img(ImageSource::Render(payload.thumbnail.image.clone()))
+            .size_full()
+            .rounded(px(RADIUS_PREVIEW))
+            .object_fit(ObjectFit::Cover);
         let thumbnail = div()
             .id("thumbnail")
             .absolute()
-            .child(
-                img(ImageSource::Render(payload.thumbnail.image.clone()))
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            )
+            .top_0()
+            .left_0()
+            .w(px(CARD_WIDTH as f32))
+            .h(px(card_height))
+            .child(image)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, _| this.press(event)),
@@ -301,28 +308,6 @@ impl PreviewView {
                 cx.listener(|this, event: &MouseMoveEvent, window, _| this.drag(event, window)),
             )
             .on_click(cx.listener(|this, _, _, cx| this.open(cx)));
-        // `group-hover:scale-[1.02]`, as a slightly larger centred box.
-        let scale_box = move |element: gpui::Stateful<Div>, scale: f32| {
-            let width = CARD_WIDTH as f32 * scale;
-            let height = card_height * scale;
-            element
-                .left(px((CARD_WIDTH as f32 - width) / 2.0))
-                .top(px((card_height - height) / 2.0))
-                .w(px(width))
-                .h(px(height))
-        };
-        let thumbnail = if epoch == 0 {
-            scale_box(thumbnail, 1.0).into_any_element()
-        } else {
-            let (from, to) = if hovered { (1.0, 1.02) } else { (1.02, 1.0) };
-            thumbnail
-                .with_animation(
-                    ("thumbnail-scale", epoch),
-                    Animation::new(SCALE_TRANSITION).with_easing(ease_out_soft()),
-                    move |element, delta| scale_box(element, from + (to - from) * delta),
-                )
-                .into_any_element()
-        };
 
         let chip = div()
             .absolute()
@@ -539,6 +524,8 @@ impl Render for PreviewView {
 struct PreviewController {
     handle: WindowHandle<PreviewView>,
     window: Retained<NSWindow>,
+    /// GPUI's content view, which owns the Metal layer.
+    view: Retained<NSView>,
 }
 
 impl Global for PreviewController {}
@@ -548,24 +535,48 @@ impl Global for PreviewController {}
 pub fn show(payload: PreviewPayload, host: Rc<dyn PreviewHost>, cx: &mut App) -> Result<()> {
     let display = displays::under_cursor()?;
     let frame = window_frame(display.work_area, payload.width, payload.height);
+    let cocoa = displays::flip(frame, displays::primary_height()?);
     if !cx.has_global::<PreviewController>() {
         let controller = create(host, frame, cx)?;
         cx.set_global(controller);
     }
     let controller = cx.global::<PreviewController>();
-    let (handle, window) = (controller.handle, controller.window.clone());
-    let cocoa = displays::flip(frame, displays::primary_height()?);
-    window.setFrame_display(
-        NSRect::new(
-            NSPoint::new(cocoa.x, cocoa.y),
-            NSSize::new(cocoa.width, cocoa.height),
-        ),
-        true,
+    let (handle, window, content) = (
+        controller.handle,
+        controller.window.clone(),
+        controller.view.clone(),
     );
-    handle
-        .update(cx, |view, _, cx| view.show(payload, cx))
+    let generation = handle
+        .update(cx, |view, _, cx| {
+            view.show(payload, cx);
+            view.generation
+        })
         .map_err(|error| eyre!("{error}"))?;
-    window.orderFrontRegardless();
+    // Move the window once this update has returned. AppKit calls GPUI's
+    // resize and backing-scale hooks synchronously, and those borrow the app:
+    // inside an update they fail quietly, and the window keeps the size and
+    // scale of the display it was last on (a preview moved from a 2× laptop
+    // to a 1× monitor drew at twice its size, clipped to the window).
+    cx.spawn(async move |cx| {
+        let current = handle.read_with(cx, |view, _| {
+            view.generation == generation && view.phase != Phase::Hidden
+        });
+        if !matches!(current, Ok(true)) {
+            return;
+        }
+        window.setFrame_display(
+            NSRect::new(
+                NSPoint::new(cocoa.x, cocoa.y),
+                NSSize::new(cocoa.width, cocoa.height),
+            ),
+            true,
+        );
+        window.orderFrontRegardless();
+        // GPUI reads the screen's scale only here, and AppKit does not send
+        // it when a hidden window moves to a display with another scale.
+        content.viewDidChangeBackingProperties();
+    })
+    .detach();
     Ok(())
 }
 
@@ -610,11 +621,12 @@ fn create(host: Rc<dyn PreviewHost>, frame: Rect, cx: &mut App) -> Result<Previe
     let handle = cx
         .open_window(options, |_, cx| cx.new(|_| PreviewView::new(host)))
         .map_err(|error| eyre!("{error}"))?;
-    let window = handle
-        .update(cx, |_, window, _| {
-            ns_view(window).and_then(|view| view.window())
-        })
+    let view = handle
+        .update(cx, |_, window, _| ns_view(window))
         .map_err(|error| eyre!("{error}"))?
+        .ok_or_else(|| eyre!("the preview has no NSView"))?;
+    let window = view
+        .window()
         .ok_or_else(|| eyre!("the preview has no NSWindow"))?;
     // Electron: alwaysOnTop "floating", all Spaces including full-screen ones.
     window.setLevel(NSFloatingWindowLevel);
@@ -624,7 +636,11 @@ fn create(host: Rc<dyn PreviewHost>, frame: Rect, cx: &mut App) -> Result<Previe
     );
     window.setHidesOnDeactivate(false);
     window.setHasShadow(false);
-    Ok(PreviewController { handle, window })
+    Ok(PreviewController {
+        handle,
+        window,
+        view,
+    })
 }
 
 /// The AppKit view behind a GPUI window.
