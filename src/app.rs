@@ -10,6 +10,7 @@ use crate::capture_store::CaptureStore;
 use crate::hotkeys::Hotkeys;
 use crate::paths::Paths;
 use crate::settings::model::SettingsModel;
+use crate::updater::model::Updater;
 
 impl gpui::Global for Hotkeys {}
 
@@ -70,8 +71,15 @@ pub fn run(paths: Paths) -> Result<()> {
             crate::tray::update_menu(&shortcuts);
         })
         .detach();
+        let updater = Updater::init(paths.updates.clone(), cx);
+        cx.observe(&updater, |updater, cx| {
+            crate::tray::set_update_offer(updater.read(cx).status().menu_offer());
+        })
+        .detach();
         cx.on_app_quit(|cx| {
             release_hotkeys(cx);
+            // A quit ss did not start (logout, an Apple Event) installs too.
+            Updater::install_on_quit(cx);
             async {}
         })
         .detach();
@@ -99,13 +107,14 @@ pub fn install_basics(cx: &mut App) {
 
 /// Quits after finishing any recording (plan R7: synchronously, at most
 /// 5 s + 2 s, because `on_app_quit` gets too little time), releasing global
-/// shortcuts and removing the menu bar item.
+/// shortcuts, removing the menu bar item and installing a waiting update.
 pub fn quit(cx: &mut App) {
     if let Some(actions) = cx.try_global::<Actions>() {
         actions.stop_recording_blocking();
     }
     release_hotkeys(cx);
     crate::tray::remove();
+    Updater::install_on_quit(cx);
     cx.quit();
 }
 

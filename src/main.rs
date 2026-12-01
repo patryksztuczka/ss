@@ -45,6 +45,8 @@ mod thumbnail;
 #[cfg(target_os = "macos")]
 mod tray;
 #[cfg(target_os = "macos")]
+mod updater;
+#[cfg(target_os = "macos")]
 mod window_list;
 #[cfg(target_os = "macos")]
 mod windows;
@@ -98,6 +100,9 @@ enum Command {
         /// Settings: show a shortcut row recording, with the ⌥-only hint.
         #[arg(long)]
         recording: bool,
+        /// Settings: show this version as ready to install, e.g. 0.2.0.
+        #[arg(long)]
+        update: Option<String>,
         /// Preview: show the capture as a recording.
         #[arg(long)]
         video: bool,
@@ -275,6 +280,7 @@ fn main() -> Result<()> {
             granted,
             failed,
             recording,
+            update,
             video,
             hover,
             chip,
@@ -302,6 +308,7 @@ fn main() -> Result<()> {
                     granted,
                     failed,
                     recording,
+                    update,
                     video,
                     hover,
                     chip,

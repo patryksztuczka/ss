@@ -8,8 +8,9 @@ GPUI. It replaced an Electron app, removed after `d2a487e`; read it with
 refer to that code.
 
 Targets are macOS 15+ on Apple silicon only. Do not add Linux code, platform
-traits or cross-platform seams. Updates (Sparkle), Developer ID signing and
-notarization are deferred; do not add them until asked.
+traits or cross-platform seams. Updates are ss's own (`updater`, after HEX's),
+not Sparkle. Developer ID signing and notarization are deferred; do not add
+them until asked.
 
 ## Architecture
 
@@ -101,14 +102,26 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   15); `outline` is the click-through accent outline around Window's target,
   on that window's own display. Choosing fades it out, closes it and only
   then runs the existing action.
+- `updater`: the in-app updater, after `anomalyco/hex`'s. Polls
+  `stable.json` on the Latest GitHub release (10 s after launch, hourly, and
+  Check for Updates), takes any release that is not the running version
+  (versions are never compared), downloads the ZIP through `/usr/bin/curl`
+  with its size and SHA-256 checked, unpacks it beside `ss.app` as
+  `.ss-update-<version>/`, verifies it against `resources/update-requirement.txt`
+  and swaps the two bundles (`renamex_np` `RENAME_SWAP`) on Restart to Update
+  or quit. `manifest` is the pure format and client rule, `install` the
+  bundle work, `model` the GPUI entity the tray and Settings observe. Only
+  builds signed with the release certificate check (`cargo run` and ad-hoc
+  bundles never do); `SS_UPDATE_MANIFEST_URL` points one at another HTTPS
+  manifest.
 - *planned*: `migrate` (Chromium-cache cleanup, deferred).
 
 Keep modules deep. Callers should not coordinate file formats, child processes
 or AppKit details. Add a seam only when a second real adapter exists or a
 current test needs substitution.
 
-Core modules never import `gpui`. The exception is `settings::model`, which
-stays separate from the pure model in `settings`.
+Core modules never import `gpui`. The exceptions are `settings::model` and
+`updater::model`, which stay separate from their pure modules.
 
 ## Invariants
 
@@ -135,6 +148,10 @@ stays separate from the pure model in `settings`.
   hotkeys, register login items, call `CGRequestScreenCaptureAccess` or open
   System Settings outside a deliberate manual test. Previews and tests use
   `FakeSetup`.
+- The release signing key (`scripts/signing-cert.sh`) never enters the repo.
+  `resources/update-requirement.txt` pins its certificate: changing it, or
+  signing releases with another key, strands every installed copy unless
+  done as `docs/releasing.md` describes.
 - Native callbacks (Carbon hotkeys, status-item targets) only send an
   `Action` into the channel; GPUI performs it on the foreground.
 
@@ -194,7 +211,9 @@ scripts/capture-preview.sh /tmp/ss-editor.png editor --image window.png
 scripts/capture-preview.sh /tmp/ss-editor-collage.png editor --collage 3
 SS_PREVIEW_MIN_WIDTH=300 scripts/capture-preview.sh /tmp/ss-hud.png hud --hover window
 SS_PREVIEW_MIN_WIDTH=300 scripts/capture-preview.sh /tmp/ss-hud.png hud --hover window --no-window
-scripts/bundle.sh   # target/release/ss.app and the DMG
+scripts/bundle.sh   # target/release/ss.app, the DMG and the update ZIP (ad-hoc)
+scripts/manifest.sh 0.2.0 target/release/ss-0.2.0-arm64.zip target/release/ss-0.2.0-arm64.dmg
+scripts/capture-preview.sh /tmp/ss-settings.png settings --scroll bottom --update 0.2.0
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
@@ -210,9 +229,13 @@ Xcode's Metal compiler; the Command Line Tools are enough.
 - Bundle identifier `dev.sztuczka.ss`, product name `ss`, executable `ss`.
 - `LSUIElement` (no Dock icon) and `LSMinimumSystemVersion` 15.0, arm64 only.
 - The data folder name stays `ss`.
-- `scripts/bundle.sh` builds `target/release/ss.app` (ad-hoc signed) and
-  `ss-<version>-arm64.dmg`. The version comes from `Cargo.toml` only.
+- `scripts/bundle.sh` builds `target/release/ss.app`,
+  `ss-<version>-arm64.dmg` and `ss-<version>-arm64.zip`: ad-hoc signed, or
+  with `SS_SIGNING_P12` signed with ss's self-signed release certificate. The
+  version comes from `Cargo.toml` only.
 - `scripts/release.sh X.Y.Z` bumps the version, commits, tags `vX.Y.Z` and
-  pushes; `.github/workflows/release.yml` builds the DMG on the tag and
-  publishes the GitHub release. See `docs/releasing.md`.
-- Developer ID signing, notarization and Sparkle are deferred.
+  pushes; `.github/workflows/release.yml` signs with the
+  `SS_SIGNING_CERTIFICATE` secrets, writes `stable.json` and publishes the
+  GitHub release as Latest, which installed copies then update to. See
+  `docs/releasing.md`.
+- Developer ID signing and notarization are deferred.

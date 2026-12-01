@@ -18,6 +18,7 @@ use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString};
 use crate::accelerator;
 use crate::actions::{Action, Folder};
 use crate::settings::{ShortcutAction, Shortcuts};
+use crate::updater::model::MenuOffer;
 
 const ICON_1X: &[u8] = include_bytes!("../resources/trayTemplate.png");
 const ICON_2X: &[u8] = include_bytes!("../resources/trayTemplate@2x.png");
@@ -38,15 +39,27 @@ pub enum MenuEntry {
     Separator,
 }
 
-/// The menu from `Tray.ts`, with the user's accelerators.
-pub fn menu_entries(shortcuts: &Shortcuts) -> Vec<MenuEntry> {
+/// The menu from `Tray.ts`, with the user's accelerators, led by an
+/// update's offer when there is one.
+pub fn menu_entries(shortcuts: &Shortcuts, offer: Option<MenuOffer>) -> Vec<MenuEntry> {
     let item = |title, action, accelerator: Option<&str>| MenuEntry::Item {
         title,
         action,
         accelerator: accelerator.map(str::to_owned),
     };
     let shortcut = |action| Some(shortcuts.get(action));
-    vec![
+    let update = match offer {
+        Some(MenuOffer::Restart) => vec![
+            item("Restart to Update", Action::RestartToUpdate, None),
+            MenuEntry::Separator,
+        ],
+        Some(MenuOffer::Download) => vec![
+            item("Download Update…", Action::DownloadUpdate, None),
+            MenuEntry::Separator,
+        ],
+        None => Vec::new(),
+    };
+    let captures = [
         item(
             "Capture HUD…",
             Action::OpenHud,
@@ -97,9 +110,11 @@ pub fn menu_entries(shortcuts: &Shortcuts) -> Vec<MenuEntry> {
         ),
         MenuEntry::Separator,
         item("Setup Guide…", Action::OpenOnboarding, None),
+        item("Check for Updates…", Action::CheckForUpdates, None),
         item("Settings…", Action::OpenSettings, Some("Command+,")),
         item("Quit ss", Action::Quit, Some("Command+Q")),
-    ]
+    ];
+    update.into_iter().chain(captures).collect()
 }
 
 #[derive(Debug)]
@@ -151,6 +166,8 @@ struct Tray {
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     target: Retained<StatusItemTarget>,
+    shortcuts: Shortcuts,
+    offer: Option<MenuOffer>,
 }
 
 thread_local! {
@@ -161,7 +178,7 @@ thread_local! {
 pub fn install(actions: UnboundedSender<Action>, shortcuts: &Shortcuts) -> Result<()> {
     let mtm = MainThreadMarker::new().ok_or_else(|| eyre!("the tray needs the main thread"))?;
     let target = StatusItemTarget::new(actions, mtm);
-    let menu = build_menu(shortcuts, &target, mtm);
+    let menu = build_menu(shortcuts, None, &target, mtm);
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(VARIABLE_LENGTH);
     let button = item
         .button(mtm)
@@ -178,18 +195,36 @@ pub fn install(actions: UnboundedSender<Action>, shortcuts: &Shortcuts) -> Resul
         button.setAction(Some(sel!(statusItemClicked:)));
     }
     button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
-    TRAY.with(|tray| *tray.borrow_mut() = Some(Tray { item, menu, target }));
+    TRAY.with(|tray| {
+        *tray.borrow_mut() = Some(Tray {
+            item,
+            menu,
+            target,
+            shortcuts: shortcuts.clone(),
+            offer: None,
+        })
+    });
     Ok(())
 }
 
 /// Rebuilds the menu so its key equivalents match `shortcuts`.
 pub fn update_menu(shortcuts: &Shortcuts) {
+    rebuild(|tray| tray.shortcuts = shortcuts.clone());
+}
+
+/// Shows (or removes) an update's offer at the top of the menu.
+pub fn set_update_offer(offer: Option<MenuOffer>) {
+    rebuild(|tray| tray.offer = offer);
+}
+
+fn rebuild(change: impl FnOnce(&mut Tray)) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     TRAY.with(|tray| {
         if let Some(tray) = tray.borrow_mut().as_mut() {
-            tray.menu = build_menu(shortcuts, &tray.target, mtm);
+            change(tray);
+            tray.menu = build_menu(&tray.shortcuts, tray.offer, &tray.target, mtm);
             if !RECORDING.load(Ordering::Acquire) {
                 tray.item.setMenu(Some(&tray.menu));
             }
@@ -250,11 +285,12 @@ pub fn remove() {
 
 fn build_menu(
     shortcuts: &Shortcuts,
+    offer: Option<MenuOffer>,
     target: &StatusItemTarget,
     mtm: MainThreadMarker,
 ) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("ss"));
-    for entry in menu_entries(shortcuts) {
+    for entry in menu_entries(shortcuts, offer) {
         let MenuEntry::Item {
             title,
             action,
@@ -306,7 +342,7 @@ fn modifier_flags(modifiers: accelerator::Modifiers) -> NSEventModifierFlags {
 }
 
 /// Menu item tags index this table.
-const TAGGED_ACTIONS: [Action; 13] = [
+const TAGGED_ACTIONS: [Action; 16] = [
     Action::CaptureArea,
     Action::CaptureScreen,
     Action::RecordArea,
@@ -320,6 +356,9 @@ const TAGGED_ACTIONS: [Action; 13] = [
     Action::StopRecording,
     Action::CaptureWindow,
     Action::OpenHud,
+    Action::CheckForUpdates,
+    Action::RestartToUpdate,
+    Action::DownloadUpdate,
 ];
 
 fn tag_for_action(action: Action) -> isize {
@@ -354,7 +393,7 @@ mod tests {
 
     #[test]
     fn menu_matches_tray_ts() {
-        let entries = menu_entries(&ShortcutPreset::System.shortcuts());
+        let entries = menu_entries(&ShortcutPreset::System.shortcuts(), None);
         let layout: Vec<_> = entries
             .iter()
             .map(|entry| match entry {
@@ -381,6 +420,7 @@ mod tests {
                 "Open Recordings ",
                 "---",
                 "Setup Guide… ",
+                "Check for Updates… ",
                 "Settings… Command+,",
                 "Quit ss Command+Q",
             ]
@@ -391,7 +431,7 @@ mod tests {
     fn capture_window_shows_its_shortcut_when_set() {
         let mut shortcuts = Shortcuts::default();
         shortcuts.set(ShortcutAction::CaptureWindow, "Control+Shift+W");
-        let entries = menu_entries(&shortcuts);
+        let entries = menu_entries(&shortcuts, None);
         let screen = entries
             .iter()
             .position(|entry| {
@@ -415,6 +455,32 @@ mod tests {
     }
 
     #[test]
+    fn an_update_offer_leads_the_menu() {
+        let shortcuts = Shortcuts::default();
+        let restart = menu_entries(&shortcuts, Some(MenuOffer::Restart));
+        assert_eq!(
+            restart[..2],
+            [
+                MenuEntry::Item {
+                    title: "Restart to Update",
+                    action: Action::RestartToUpdate,
+                    accelerator: None,
+                },
+                MenuEntry::Separator,
+            ]
+        );
+        assert_eq!(restart[2..], menu_entries(&shortcuts, None)[..]);
+        let download = menu_entries(&shortcuts, Some(MenuOffer::Download));
+        assert!(matches!(
+            download[0],
+            MenuEntry::Item {
+                action: Action::DownloadUpdate,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn elapsed_time_reads_minutes_and_seconds() {
         use std::time::Duration;
         assert_eq!(format_elapsed(Duration::from_millis(999)), "0:00");
@@ -425,9 +491,11 @@ mod tests {
 
     #[test]
     fn every_menu_action_has_a_tag() {
-        for entry in menu_entries(&Shortcuts::default()) {
-            if let MenuEntry::Item { action, .. } = entry {
-                assert_eq!(action_for_tag(tag_for_action(action)), Some(action));
+        for offer in [None, Some(MenuOffer::Restart), Some(MenuOffer::Download)] {
+            for entry in menu_entries(&Shortcuts::default(), offer) {
+                if let MenuEntry::Item { action, .. } = entry {
+                    assert_eq!(action_for_tag(tag_for_action(action)), Some(action));
+                }
             }
         }
         assert_eq!(action_for_tag(-1), None);
@@ -438,7 +506,7 @@ mod tests {
     fn unassigned_shortcuts_have_no_key_equivalent() {
         let mut shortcuts = Shortcuts::default();
         shortcuts.set(ShortcutAction::OpenLast, "");
-        let entries = menu_entries(&shortcuts);
+        let entries = menu_entries(&shortcuts, None);
         let edit_last = entries
             .iter()
             .find(|entry| {

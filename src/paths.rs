@@ -17,6 +17,8 @@ pub struct Paths {
     pub logs: PathBuf,
     pub log_file: PathBuf,
     pub lock_file: PathBuf,
+    /// Update downloads, removed once unpacked (`updater`).
+    pub updates: PathBuf,
     pub default_images: PathBuf,
     pub default_recordings: PathBuf,
 }
@@ -43,6 +45,7 @@ impl Paths {
             log_file: logs.join("ss.log"),
             logs,
             lock_file: data.join("ss.lock"),
+            updates: data.join("updates"),
             default_images: pictures.join("ss"),
             default_recordings: movies.join("ss"),
             data,
@@ -77,6 +80,7 @@ mod tests {
         assert_eq!(paths.settings_file, Path::new("/data/ss/settings.json"));
         assert_eq!(paths.log_file, Path::new("/data/ss/logs/ss.log"));
         assert_eq!(paths.lock_file, Path::new("/data/ss/ss.lock"));
+        assert_eq!(paths.updates, Path::new("/data/ss/updates"));
         assert_eq!(paths.default_images, Path::new("/home/Pictures/ss"));
         assert_eq!(paths.default_recordings, Path::new("/home/Movies/ss"));
     }
