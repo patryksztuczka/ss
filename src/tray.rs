@@ -48,6 +48,12 @@ pub fn menu_entries(shortcuts: &Shortcuts) -> Vec<MenuEntry> {
     let shortcut = |action| Some(shortcuts.get(action));
     vec![
         item(
+            "Capture HUD…",
+            Action::OpenHud,
+            shortcut(ShortcutAction::CaptureHud),
+        ),
+        MenuEntry::Separator,
+        item(
             "Capture Area",
             Action::CaptureArea,
             shortcut(ShortcutAction::CaptureArea),
@@ -300,7 +306,7 @@ fn modifier_flags(modifiers: accelerator::Modifiers) -> NSEventModifierFlags {
 }
 
 /// Menu item tags index this table.
-const TAGGED_ACTIONS: [Action; 12] = [
+const TAGGED_ACTIONS: [Action; 13] = [
     Action::CaptureArea,
     Action::CaptureScreen,
     Action::RecordArea,
@@ -313,6 +319,7 @@ const TAGGED_ACTIONS: [Action; 12] = [
     Action::Quit,
     Action::StopRecording,
     Action::CaptureWindow,
+    Action::OpenHud,
 ];
 
 fn tag_for_action(action: Action) -> isize {
@@ -360,6 +367,8 @@ mod tests {
         assert_eq!(
             layout,
             [
+                "Capture HUD… Shift+Command+2",
+                "---",
                 "Capture Area Shift+Command+4",
                 "Capture Screen Shift+Command+3",
                 "Capture Window ",

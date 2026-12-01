@@ -34,6 +34,8 @@ pub enum Target {
     Region,
     /// The menu bar item showing a running recording's timer.
     TrayRecording,
+    /// The capture HUD's ring, in a small window mid-display.
+    Hud,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -61,8 +63,8 @@ pub struct Options {
     pub recording: bool,
     /// Preview: a recording instead of a screenshot.
     pub video: bool,
-    /// Preview: hover controls showing.
-    pub hover: bool,
+    /// Preview: hover controls showing (any value). HUD: the hovered mode.
+    pub hover: Option<String>,
     /// Preview: the status chip text.
     pub chip: Option<String>,
     /// Editor: background id ("sky", "none", …).
@@ -85,6 +87,8 @@ pub struct Options {
     pub drag: Option<String>,
     /// Editor: this PNG instead of the OCR fixture.
     pub image: Option<std::path::PathBuf>,
+    /// HUD: nothing focused.
+    pub no_window: bool,
 }
 
 pub fn run(target: Target, options: Options) -> Result<()> {
@@ -121,6 +125,7 @@ pub fn run(target: Target, options: Options) -> Result<()> {
             Target::Editor => open_editor(&options, cx),
             Target::Region => open_region(&options, cx),
             Target::TrayRecording => open_tray_recording(cx),
+            Target::Hud => open_hud(&options, cx),
         };
         match result {
             Ok(()) => float_windows(),
@@ -190,7 +195,7 @@ fn open_preview(options: &Options, cx: &mut App) -> Result<()> {
     };
     preview::show(payload, Rc::new(LoggingHost), cx)?;
     let handle = preview::handle(cx).ok_or_else(|| eyre!("no preview window"))?;
-    let hover = options.hover;
+    let hover = options.hover.is_some();
     let chip = options.chip.clone();
     handle
         .update(cx, |view, _, cx| {
@@ -220,6 +225,22 @@ fn open_region(options: &Options, cx: &mut App) -> Result<()> {
         None => None,
     };
     crate::windows::region::preview(drag, cx)
+}
+
+fn open_hud(options: &Options, cx: &mut App) -> Result<()> {
+    use crate::windows::hud::{self, ring::Mode};
+    let hovered = match options.hover.as_deref() {
+        None | Some("") => None,
+        Some(name) => Some(
+            Mode::ALL
+                .into_iter()
+                .find(|mode| mode.label().to_lowercase().replace(' ', "-") == name)
+                .ok_or_else(|| {
+                    eyre!("--hover wants area, window, pick-window, screen, record-screen or record-area")
+                })?,
+        ),
+    };
+    hud::preview(hovered, options.no_window, cx)
 }
 
 /// The tray as it looks 3 s into a recording; menu actions are ignored.

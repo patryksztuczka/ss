@@ -101,9 +101,10 @@ enum Command {
         /// Preview: show the capture as a recording.
         #[arg(long)]
         video: bool,
-        /// Preview: show the hover controls.
-        #[arg(long)]
-        hover: bool,
+        /// Preview: show the hover controls. HUD: the hovered mode, e.g.
+        /// "window" or "record-area".
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        hover: Option<String>,
         /// Preview: the status chip text.
         #[arg(long)]
         chip: Option<String>,
@@ -137,6 +138,9 @@ enum Command {
         /// Editor: this PNG instead of the OCR fixture, e.g. a window capture.
         #[arg(long)]
         image: Option<std::path::PathBuf>,
+        /// HUD: nothing focused, so Window is greyed out.
+        #[arg(long)]
+        no_window: bool,
     },
     /// Helpers ss runs itself.
     #[command(subcommand, hide = true)]
@@ -284,6 +288,7 @@ fn main() -> Result<()> {
             collage,
             drag,
             image,
+            no_window,
         } => {
             if !DEBUG_COMMANDS_ENABLED {
                 return Err(eyre!("previews are only available in debug builds"));
@@ -310,6 +315,7 @@ fn main() -> Result<()> {
                     collage: collage.map(usize::from),
                     drag,
                     image,
+                    no_window,
                 },
             )
         }

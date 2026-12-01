@@ -41,8 +41,10 @@ pub fn run(paths: Paths) -> Result<()> {
 
         let shortcuts = settings.read(cx).settings().shortcuts.clone();
         let hotkey_sender = sender.clone();
-        match Hotkeys::install(move |action| {
-            let _ = hotkey_sender.unbounded_send(Action::from(action));
+        match Hotkeys::install(move |action, edge| {
+            if let Some(action) = Action::for_shortcut(action, edge) {
+                let _ = hotkey_sender.unbounded_send(action);
+            }
         }) {
             Ok(mut hotkeys) => {
                 hotkeys.apply(&shortcuts);
