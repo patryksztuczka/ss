@@ -28,7 +28,8 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
 - `accelerator`: Electron accelerator strings: display formatting, parsing to
   Carbon key codes and NSMenu key equivalents, and keystroke → accelerator.
 - `hotkeys`: Carbon `RegisterEventHotKey` global shortcuts with pause; presses
-  are handed to GPUI through a channel.
+  (and releases, which only the HUD shortcut uses) are handed to GPUI through
+  a channel.
 - `capture_store`: capture ids, history rebuilt from `captures/*.png`,
   pruning to 60, timestamp names.
 - `screencapture`: the `/usr/sbin/screencapture` wrapper and
@@ -42,7 +43,8 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   `Snapshot` per overlay and hit-test it, never CoreGraphics per mouse move.
 - `clipboard`: exact PNG bytes as `public.png`, text via arboard, file URLs.
 - `actions`: what shortcuts, the tray and windows trigger; one capture at a
-  time.
+  time. `capture_window` takes a `WindowTarget`: the focused window at
+  capture time, or one the HUD (or Pick window) already chose.
 - `tray`: the NSStatusItem and its menu (menu attached except while
   recording; macOS 26 only shows attached status-item menus).
 - `app`: GPUI bootstrap, accessory activation policy, global actions and key
@@ -86,11 +88,19 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   one), the layout picker and R, and what a stage drag does (swap, split,
   crop) over `compose::collage`'s geometry. The editor renders and exports
   the collage; a copied or saved one joins the history (`actions::add_image`).
-- `preview`: `ss preview settings|onboarding`, fixture windows for UI work.
+- `preview`: `ss preview settings|onboarding|hud|…`, fixture windows for UI work.
 - `debug`: `ss debug …` tools, debug builds only.
 - `recorder`: one recording at a time over `screencapture -v` (stdin held
   open; SIGINT, then SIGTERM), with a single finalisation path.
 - `windows::region`: the record-area overlay.
+- `windows::hud`: the capture HUD, a non-activating panel over the display
+  under the pointer (so the focused app keeps focus). `ring` is its pure
+  geometry (segments by angle, the hub dead zone, keys 1–6 and Esc,
+  placement, the hover wedge); `glass` puts the native material under GPUI's
+  content (`NSGlassEffectView` on macOS 26, a masked `NSVisualEffectView` on
+  15); `outline` is the click-through accent outline around Window's target,
+  on that window's own display. Choosing fades it out, closes it and only
+  then runs the existing action.
 - *planned*: `migrate` (Chromium-cache cleanup, deferred).
 
 Keep modules deep. Callers should not coordinate file formats, child processes
@@ -182,6 +192,8 @@ scripts/capture-preview.sh /tmp/ss-editor.png editor --highlight
 scripts/capture-preview.sh /tmp/ss-editor-rail.png editor --rail
 scripts/capture-preview.sh /tmp/ss-editor.png editor --image window.png
 scripts/capture-preview.sh /tmp/ss-editor-collage.png editor --collage 3
+SS_PREVIEW_MIN_WIDTH=300 scripts/capture-preview.sh /tmp/ss-hud.png hud --hover window
+SS_PREVIEW_MIN_WIDTH=300 scripts/capture-preview.sh /tmp/ss-hud.png hud --hover window --no-window
 scripts/bundle.sh   # target/release/ss.app and the DMG
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
