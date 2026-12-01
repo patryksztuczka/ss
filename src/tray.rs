@@ -57,6 +57,11 @@ pub fn menu_entries(shortcuts: &Shortcuts) -> Vec<MenuEntry> {
             Action::CaptureScreen,
             shortcut(ShortcutAction::CaptureScreen),
         ),
+        item(
+            "Capture Window",
+            Action::CaptureWindow,
+            shortcut(ShortcutAction::CaptureWindow),
+        ),
         MenuEntry::Separator,
         item(
             "Record Area",
@@ -295,7 +300,7 @@ fn modifier_flags(modifiers: accelerator::Modifiers) -> NSEventModifierFlags {
 }
 
 /// Menu item tags index this table.
-const TAGGED_ACTIONS: [Action; 11] = [
+const TAGGED_ACTIONS: [Action; 12] = [
     Action::CaptureArea,
     Action::CaptureScreen,
     Action::RecordArea,
@@ -307,6 +312,7 @@ const TAGGED_ACTIONS: [Action; 11] = [
     Action::OpenSettings,
     Action::Quit,
     Action::StopRecording,
+    Action::CaptureWindow,
 ];
 
 fn tag_for_action(action: Action) -> isize {
@@ -356,6 +362,7 @@ mod tests {
             [
                 "Capture Area Shift+Command+4",
                 "Capture Screen Shift+Command+3",
+                "Capture Window ",
                 "---",
                 "Record Area Shift+Command+5",
                 "Record Screen Alt+Shift+Command+5",
@@ -368,6 +375,33 @@ mod tests {
                 "Settings… Command+,",
                 "Quit ss Command+Q",
             ]
+        );
+    }
+
+    #[test]
+    fn capture_window_shows_its_shortcut_when_set() {
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.set(ShortcutAction::CaptureWindow, "Control+Shift+W");
+        let entries = menu_entries(&shortcuts);
+        let screen = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::Item {
+                        title: "Capture Screen",
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            entries[screen + 1],
+            MenuEntry::Item {
+                title: "Capture Window",
+                action: Action::CaptureWindow,
+                accelerator: Some("Control+Shift+W".into()),
+            }
         );
     }
 

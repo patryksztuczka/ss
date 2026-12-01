@@ -81,6 +81,8 @@ pub struct Options {
     pub rail: bool,
     /// Region: "x,y,w,h" of a selection in progress.
     pub drag: Option<String>,
+    /// Editor: this PNG instead of the OCR fixture.
+    pub image: Option<std::path::PathBuf>,
 }
 
 pub fn run(target: Target, options: Options) -> Result<()> {
@@ -263,7 +265,11 @@ fn open_editor(options: &Options, cx: &mut App) -> Result<()> {
     } else if options.load_failed {
         Load::Failed
     } else {
-        let source = crate::compose::Source::from_png(&std::fs::read(fixture("ocr-welcome.png"))?)?;
+        let png = options
+            .image
+            .clone()
+            .unwrap_or_else(|| fixture("ocr-welcome.png"));
+        let source = crate::compose::Source::from_png(&std::fs::read(png)?)?;
         let inset = crate::compose::detect_edge_color(&source);
         Load::Ready(std::sync::Arc::new(source), inset)
     };
