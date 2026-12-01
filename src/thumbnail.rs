@@ -110,6 +110,79 @@ pub fn video_poster(path: &Path, width: u32) -> Result<RgbaImage> {
     from_png(&png, width)
 }
 
+/// A movie's length from its `moov/mvhd` header, without decoding it.
+/// Blocking; run on the background executor.
+pub fn movie_duration(path: &Path) -> Result<std::time::Duration> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut offset = 0;
+    while offset + 8 <= length {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8])?;
+        let (size, header_length) = match u32::from_be_bytes(header[..4].try_into()?) {
+            0 => (length - offset, 8),
+            1 => {
+                file.read_exact(&mut header[8..])?;
+                (u64::from_be_bytes(header[8..].try_into()?), 16)
+            }
+            size => (u64::from(size), 8),
+        };
+        if size < header_length {
+            break;
+        }
+        if &header[4..8] == b"moov" {
+            // Screen recordings keep moov small; refuse anything absurd.
+            let body = size - header_length;
+            if body > 64 << 20 {
+                return Err(eyre!("moov atom is {body} bytes"));
+            }
+            let mut moov = vec![0; body as usize];
+            file.read_exact(&mut moov)?;
+            return mvhd_duration(&moov).ok_or_else(|| eyre!("no usable mvhd atom"));
+        }
+        offset += size;
+    }
+    Err(eyre!("no moov atom"))
+}
+
+/// The duration in a `moov` body's `mvhd` child (version 0 or 1).
+fn mvhd_duration(moov: &[u8]) -> Option<std::time::Duration> {
+    let mut rest = moov;
+    while rest.len() >= 8 {
+        let size = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+        if size < 8 || size > rest.len() {
+            return None;
+        }
+        if &rest[4..8] == b"mvhd" {
+            let body = &rest[8..size];
+            let read = |at: usize, width: usize| -> Option<u64> {
+                let bytes = body.get(at..at + width)?;
+                Some(
+                    bytes
+                        .iter()
+                        .fold(0, |value, byte| value << 8 | u64::from(*byte)),
+                )
+            };
+            let (timescale, duration) = match body.first()? {
+                0 => (read(12, 4)?, read(16, 4)?),
+                1 => (read(20, 4)?, read(24, 8)?),
+                _ => return None,
+            };
+            if timescale == 0 {
+                return None;
+            }
+            return Some(std::time::Duration::from_secs_f64(
+                duration as f64 / timescale as f64,
+            ));
+        }
+        rest = &rest[size..];
+    }
+    None
+}
+
 /// The preview thumbnail when there is no poster: a neutral card.
 pub fn empty() -> RgbaImage {
     RgbaImage::from_pixel(2, 2, image::Rgba([0xef, 0xec, 0xe8, 255]))
@@ -144,6 +217,52 @@ mod tests {
         assert_eq!(scaled_height(823, 621, 496), 374);
         assert_eq!(scaled_height(4000, 10, 160), 1);
         assert_eq!(scaled_height(0, 100, 160), 16000);
+    }
+
+    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut atom = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        atom.extend_from_slice(kind);
+        atom.extend_from_slice(body);
+        atom
+    }
+
+    #[test]
+    fn reads_the_movie_duration_from_mvhd() {
+        // Version 0: flags, creation, modification, timescale 600, duration 25 200.
+        let mut mvhd = vec![0u8; 12];
+        mvhd.extend_from_slice(&600u32.to_be_bytes());
+        mvhd.extend_from_slice(&25_200u32.to_be_bytes());
+        mvhd.extend_from_slice(&[0; 80]);
+        let moov = [atom(b"udta", &[1, 2, 3]), atom(b"mvhd", &mvhd)].concat();
+        let file = [
+            atom(b"ftyp", b"qt  "),
+            atom(b"mdat", &[0; 300]),
+            atom(b"moov", &moov),
+        ]
+        .concat();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mov");
+        std::fs::write(&path, file).unwrap();
+        assert_eq!(movie_duration(&path).unwrap().as_secs(), 42);
+
+        // Version 1 has 64-bit times.
+        let mut mvhd = vec![1u8, 0, 0, 0];
+        mvhd.extend_from_slice(&[0; 16]);
+        mvhd.extend_from_slice(&1000u32.to_be_bytes());
+        mvhd.extend_from_slice(&90_500u64.to_be_bytes());
+        assert_eq!(
+            mvhd_duration(&atom(b"mvhd", &mvhd)),
+            Some(std::time::Duration::from_millis(90_500))
+        );
+
+        std::fs::write(&path, atom(b"mdat", &[0; 10])).unwrap();
+        assert!(movie_duration(&path).is_err());
+    }
+
+    #[test]
+    fn reads_the_fixture_recording() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recording.mov");
+        assert_eq!(movie_duration(&path).unwrap().as_secs(), 42);
     }
 
     #[test]
