@@ -41,6 +41,8 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   (`NSWorkspace.frontmostApplication`, never ss) and the window under a
   point. Filtering, focus and hit-testing are pure over `WindowInfo`; take one
   `Snapshot` per overlay and hit-test it, never CoreGraphics per mouse move.
+- `app_icon`: app icons as PNG bytes, by pid (`NSRunningApplication.icon`)
+  or by bundle path (fixtures). Blocking; background executor only.
 - `clipboard`: exact PNG bytes as `public.png`, text via arboard, file URLs.
 - `actions`: what shortcuts, the tray and windows trigger; one capture at a
   time. `capture_window` takes a `WindowTarget`: the focused window at
@@ -100,7 +102,16 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   content (`NSGlassEffectView` on macOS 26, a masked `NSVisualEffectView` on
   15); `outline` is the click-through accent outline around Window's target,
   on that window's own display. Choosing fades it out, closes it and only
-  then runs the existing action.
+  then runs the existing action. `make_panel` / `panel_options` are the
+  overlay panel setup Pick window shares.
+- `windows::pick`: Pick window, the HUD's third mode. One overlay per
+  display (HUD panels with HUD glass) sharing one `PickState`: a 28% dim
+  with the highlighted window cut out and outlined, a glass label (app icon,
+  name, "title · W × H") on the display showing most of it, and the legend on
+  the pointer's display. `picker` is its pure part over one window list
+  (hit-testing, ⇥ / ⇧⇥ cycling, label display, the detail line). Click (or
+  Return) captures through `actions::capture_window` after the overlays are
+  gone; Esc reopens the HUD where it was; the HUD shortcut dismisses it.
 - *planned*: `migrate` (Chromium-cache cleanup, deferred).
 
 Keep modules deep. Callers should not coordinate file formats, child processes
@@ -194,6 +205,7 @@ scripts/capture-preview.sh /tmp/ss-editor.png editor --image window.png
 scripts/capture-preview.sh /tmp/ss-editor-collage.png editor --collage 3
 SS_PREVIEW_MIN_WIDTH=300 scripts/capture-preview.sh /tmp/ss-hud.png hud --hover window
 SS_PREVIEW_MIN_WIDTH=300 scripts/capture-preview.sh /tmp/ss-hud.png hud --hover window --no-window
+scripts/capture-preview.sh /tmp/ss-pick.png pick-window --hover 2   # 1 (front) to 3, or --no-window
 scripts/bundle.sh   # target/release/ss.app and the DMG
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings

@@ -5,9 +5,10 @@
 //! and its window stays the one "Window" captures.
 //!
 //! Choosing fades the ring out, closes it and only then runs the existing
-//! action, so the HUD never appears in a capture.
+//! action, so the HUD never appears in a capture. Pick window opens its own
+//! overlay ([`crate::windows::pick`]), whose Esc brings the ring back here.
 
-mod glass;
+pub(super) mod glass;
 mod outline;
 pub mod ring;
 
@@ -23,7 +24,7 @@ use gpui::{
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSScreenSaverWindowLevel, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -80,8 +81,19 @@ pub struct Choice {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Done(pub Option<Choice>);
 
+/// Where a ring opened, so Pick window's Esc can bring it back there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    /// The HUD window, in top-left global points.
+    bounds: Rect,
+    display: u32,
+    /// The ring's centre in the window.
+    centre: Point<Pixels>,
+}
+
 struct Active {
     handle: WindowHandle<HudView>,
+    place: Place,
     /// The HUD shortcut was let go since the ring opened. Until then a
     /// press is the same hold (or a key repeat), not a second press.
     released: bool,
@@ -96,6 +108,10 @@ impl Global for Hud {}
 /// The HUD shortcut or the tray item: opens the ring, or closes it when
 /// the shortcut is pressed again after being let go.
 pub fn toggle(cx: &mut App) {
+    // The shortcut over Pick window leaves it, like Esc but without the ring.
+    if crate::windows::pick::is_open(cx) {
+        return crate::windows::pick::dismiss(cx);
+    }
     let open = cx.try_global::<Hud>().and_then(|hud| hud.0.as_ref());
     match open {
         Some(active) if active.released => {
@@ -138,12 +154,15 @@ fn open_at_pointer(cx: &mut App) -> color_eyre::Result<()> {
         ring::place((x - bounds.x, y - bounds.y), (bounds.width, bounds.height));
     let handle = open(
         Opening {
-            bounds,
-            display: display.number,
-            centre: point(px(centre_x as f32), px(centre_y as f32)),
+            place: Place {
+                bounds,
+                display: display.number,
+                centre: point(px(centre_x as f32), px(centre_y as f32)),
+            },
             target: Target::Pending,
             hovered: None,
             interactive: true,
+            released: false,
         },
         cx,
     )?;
@@ -159,6 +178,26 @@ fn open_at_pointer(cx: &mut App) -> color_eyre::Result<()> {
     })
     .detach();
     Ok(())
+}
+
+/// Opens the ring again where it was, after Pick window's Esc. `focused`
+/// is the Window target from Pick window's own snapshot.
+pub fn reopen(place: Place, focused: Option<WindowInfo>, cx: &mut App) {
+    let target = match focused {
+        Some(window) => Target::Window(window),
+        None => Target::None,
+    };
+    let opening = Opening {
+        place,
+        target,
+        hovered: None,
+        interactive: true,
+        // The shortcut was let go long ago; a press now closes the ring.
+        released: true,
+    };
+    if let Err(error) = open(opening, cx) {
+        tracing::error!(%error, "could not show the capture HUD again");
+    }
 }
 
 /// `ss preview hud`: the ring in a small window in the middle of the display
@@ -188,15 +227,18 @@ pub fn preview(hovered: Option<Mode>, no_window: bool, cx: &mut App) -> color_ey
     };
     open(
         Opening {
-            bounds,
-            display: display.number,
-            centre: point(
-                px((width / 2.0) as f32),
-                px((ring::FRAME_RADIUS + 20.0) as f32),
-            ),
+            place: Place {
+                bounds,
+                display: display.number,
+                centre: point(
+                    px((width / 2.0) as f32),
+                    px((ring::FRAME_RADIUS + 20.0) as f32),
+                ),
+            },
             target,
             hovered,
             interactive: false,
+            released: true,
         },
         cx,
     )?;
@@ -204,34 +246,26 @@ pub fn preview(hovered: Option<Mode>, no_window: bool, cx: &mut App) -> color_ey
 }
 
 struct Opening {
-    /// The window, in top-left global points.
-    bounds: Rect,
-    display: u32,
-    /// The ring's centre in the window.
-    centre: Point<Pixels>,
+    place: Place,
     target: Target,
     hovered: Option<Mode>,
     /// Make it the key window (without activating ss) for 1–6 and Esc.
     interactive: bool,
+    /// The HUD shortcut is not held (see [`Active::released`]).
+    released: bool,
 }
 
-fn open(opening: Opening, cx: &mut App) -> color_eyre::Result<WindowHandle<HudView>> {
-    let Opening {
-        bounds,
-        display,
-        centre,
-        target,
-        hovered,
-        interactive,
-    } = opening;
+/// GPUI options for an overlay panel of `size` points on display `display`;
+/// [`make_panel`] then turns it into one.
+pub(super) fn panel_options(size_points: (f64, f64), display: u32, cx: &App) -> WindowOptions {
     let gpui_display = cx
         .displays()
         .into_iter()
         .find(|candidate| u32::from(candidate.id()) == display);
-    let options = WindowOptions {
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.0), px(0.0)),
-            size(px(bounds.width as f32), px(bounds.height as f32)),
+            size(px(size_points.0 as f32), px(size_points.1 as f32)),
         ))),
         display_id: gpui_display.map(|display| display.id()),
         titlebar: None,
@@ -243,7 +277,61 @@ fn open(opening: Opening, cx: &mut App) -> color_eyre::Result<WindowHandle<HudVi
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
-    };
+    }
+}
+
+/// Makes a GPUI window an overlay panel at `bounds` (top-left global
+/// points): borderless so it may cover the menu bar, above everything, on
+/// every Space and over fullscreen apps, and still a non-activating panel,
+/// so ss never becomes the active app. `key` makes it the key window for
+/// the keyboard; otherwise it is only ordered front. Returns GPUI's content
+/// view and the window.
+pub(super) fn make_panel(
+    window: &Window,
+    bounds: Rect,
+    key: bool,
+) -> Option<(Retained<NSView>, Retained<NSWindow>)> {
+    let primary_height = displays::primary_height().ok()?;
+    let content = ns_view(window)?;
+    let native = content.window()?;
+    native.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
+    native.setLevel(NSScreenSaverWindowLevel);
+    native.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    native.setHidesOnDeactivate(false);
+    native.setHasShadow(false);
+    let frame = displays::flip(bounds, primary_height);
+    native.setFrame_display(
+        NSRect::new(
+            NSPoint::new(frame.x, frame.y),
+            NSSize::new(frame.width, frame.height),
+        ),
+        true,
+    );
+    if key {
+        native.makeKeyAndOrderFront(None);
+    } else {
+        native.orderFrontRegardless();
+    }
+    Some((content, native))
+}
+
+fn open(opening: Opening, cx: &mut App) -> color_eyre::Result<WindowHandle<HudView>> {
+    let Opening {
+        place,
+        target,
+        hovered,
+        interactive,
+        released,
+    } = opening;
+    let Place {
+        bounds,
+        display,
+        centre,
+    } = place;
+    let options = panel_options((bounds.width, bounds.height), display, cx);
     let recording = actions::is_recording(cx);
     let handle = cx
         .open_window(options, |window, cx| {
@@ -254,41 +342,15 @@ fn open(opening: Opening, cx: &mut App) -> color_eyre::Result<WindowHandle<HudVi
             })
         })
         .map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
-    let primary_height = displays::primary_height()?;
     let view = handle
         .update(cx, |view, window, cx| {
-            let content = ns_view(window);
-            if let Some(native) = content.as_ref().and_then(|view| view.window()) {
-                // Borderless so it may cover the menu bar; above everything,
-                // on every Space and over fullscreen apps. Still a
-                // non-activating panel, so ss never becomes the active app.
-                native.setStyleMask(
-                    NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-                );
-                native.setLevel(NSScreenSaverWindowLevel);
-                native.setCollectionBehavior(
-                    NSWindowCollectionBehavior::CanJoinAllSpaces
-                        | NSWindowCollectionBehavior::FullScreenAuxiliary,
-                );
-                native.setHidesOnDeactivate(false);
-                native.setHasShadow(false);
-                let frame = displays::flip(bounds, primary_height);
-                native.setFrame_display(
-                    NSRect::new(
-                        NSPoint::new(frame.x, frame.y),
-                        NSSize::new(frame.width, frame.height),
-                    ),
-                    true,
-                );
+            if let Some((content, native)) = make_panel(window, bounds, interactive) {
                 if interactive {
-                    native.makeKeyAndOrderFront(None);
                     view.outline = Some(outline::Outline::new(native.mtm()));
-                } else {
-                    native.orderFrontRegardless();
                 }
                 view.window_number = native.windowNumber();
+                view.glass = glass::Glass::install(&content, 2);
             }
-            view.glass = content.and_then(|content| glass::Glass::install(&content, 2));
             cx.entity()
         })
         .map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
@@ -298,7 +360,8 @@ fn open(opening: Opening, cx: &mut App) -> color_eyre::Result<WindowHandle<HudVi
     });
     cx.set_global(Hud(Some(Active {
         handle,
-        released: !interactive,
+        place,
+        released,
         _done: done,
     })));
     Ok(handle)
@@ -318,15 +381,16 @@ fn finish(choice: Option<Choice>, cx: &mut App) {
     let Some(choice) = choice else {
         return;
     };
+    let place = active.place;
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor().timer(AFTER_CLOSE).await;
-        let _ = cx.update(|cx| run(choice, cx));
+        let _ = cx.update(|cx| run(choice, place, cx));
     })
     .detach();
 }
 
 /// The existing action for a mode; nothing here captures by itself.
-fn run(choice: Choice, cx: &mut App) {
+fn run(choice: Choice, place: Place, cx: &mut App) {
     let action = match choice.mode {
         Mode::Area => Action::CaptureArea,
         Mode::Screen => Action::CaptureScreen,
@@ -339,9 +403,7 @@ fn run(choice: Choice, cx: &mut App) {
             };
             return actions::capture_window(target, cx);
         }
-        // TODO(#11): run Pick window here; until then the segment is greyed
-        // out and cannot be chosen.
-        Mode::PickWindow => return tracing::info!("Pick window is not implemented yet"),
+        Mode::PickWindow => return crate::windows::pick::open(place, cx),
     };
     actions::perform(action, cx);
 }
@@ -361,7 +423,7 @@ fn hub_text(
             Target::Window(window) => elide(window_name(window), TARGET_CHARS),
             Target::None => "No window".to_owned(),
         },
-        Mode::PickWindow => "Not available yet".to_owned(),
+        Mode::PickWindow => "Point and click".to_owned(),
         Mode::RecordArea | Mode::RecordScreen if recording => "Stops recording".to_owned(),
         Mode::Area | Mode::RecordArea => "Drag to select".to_owned(),
         Mode::Screen | Mode::RecordScreen => "Whole display".to_owned(),
@@ -379,7 +441,7 @@ fn window_name(window: &WindowInfo) -> &str {
 }
 
 /// At most `max` characters, the last one an ellipsis when cut.
-fn elide(text: &str, max: usize) -> String {
+pub(super) fn elide(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
@@ -485,7 +547,6 @@ impl HudView {
 
     fn enabled(&self, mode: Mode) -> bool {
         match mode {
-            Mode::PickWindow => false,
             Mode::Window => self.target != Target::None,
             _ => true,
         }
@@ -855,7 +916,7 @@ impl Render for HudView {
     }
 }
 
-fn ns_view(window: &Window) -> Option<Retained<NSView>> {
+pub(super) fn ns_view(window: &Window) -> Option<Retained<NSView>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
@@ -996,7 +1057,7 @@ mod tests {
     #[gpui::test]
     fn greyed_out_modes_cannot_be_chosen(cx: &mut TestAppContext) {
         let (view, cx, done) = open(cx, Target::None);
-        cx.simulate_keystrokes("3 2");
+        cx.simulate_keystrokes("2");
         settle(cx);
         assert!(done.borrow().is_empty());
         cx.simulate_mouse_move(at(100.0, 60.0), None, Modifiers::none());
@@ -1011,6 +1072,20 @@ mod tests {
             *done.borrow(),
             [Done(Some(Choice {
                 mode: Mode::RecordArea,
+                window: None,
+            }))]
+        );
+    }
+
+    #[gpui::test]
+    fn pick_window_needs_no_focused_window(cx: &mut TestAppContext) {
+        let (_, cx, done) = open(cx, Target::None);
+        cx.simulate_keystrokes("3");
+        settle(cx);
+        assert_eq!(
+            *done.borrow(),
+            [Done(Some(Choice {
+                mode: Mode::PickWindow,
                 window: None,
             }))]
         );
