@@ -150,8 +150,7 @@ pub fn perform(action: Action, cx: &mut App) {
         Action::OpenLast => open_last(cx),
         // TODO(#10): open the capture HUD here.
         Action::OpenHud => tracing::info!("the capture HUD is not implemented yet"),
-        // TODO(#9): capture the focused window here.
-        Action::CaptureWindow => tracing::info!("window capture is not implemented yet"),
+        Action::CaptureWindow => capture_window(cx),
         Action::OpenFolder(folder) => open_folder(folder, cx),
         Action::OpenOnboarding => crate::windows::onboarding::open_or_focus(cx),
         Action::OpenSettings => {
@@ -229,10 +228,10 @@ fn take_screenshot(path: &Path, area: Option<Rect>) -> Result<Option<Vec<u8>>, C
 /// Interactive screencapture also prints "could not create image from rect"
 /// when a selection yields no image; with access granted that is a cancel.
 /// `screen_access` blocks (it spawns a child), so this runs in the background.
-fn confirm_permission(
-    result: Result<Option<Vec<u8>>, CaptureError>,
+fn confirm_permission<T>(
+    result: Result<Option<T>, CaptureError>,
     screen_access: impl FnOnce() -> ScreenAccess,
-) -> Result<Option<Vec<u8>>, CaptureError> {
+) -> Result<Option<T>, CaptureError> {
     match result {
         Err(CaptureError::Permission(detail)) if screen_access() == ScreenAccess::Granted => {
             tracing::debug!(%detail, "no image although Screen Recording is granted");
@@ -242,6 +241,60 @@ fn confirm_permission(
     }
 }
 
+/// Captures the focused window, unframed, into the history, and puts it on
+/// the clipboard framed with the editor style. No focused window: logged.
+fn capture_window(cx: &mut App) {
+    let actions = cx.global::<Actions>();
+    let Some(busy) = BusyGuard::acquire(&actions.busy) else {
+        tracing::debug!("a capture is already running");
+        return;
+    };
+    let capture = actions.store.new_image();
+    let style = SettingsModel::global(cx).read(cx).settings().editor.clone();
+    preview::hide(cx);
+    let task = cx.background_spawn({
+        let path = capture.path.clone();
+        async move {
+            let Some(window) = crate::window_list::focused_window() else {
+                tracing::info!("no focused window to capture");
+                return Ok(None);
+            };
+            tracing::info!(id = window.id, app = %window.app_name, "capturing window");
+            let shot = take_window_screenshot(&path, window.id);
+            let Some(png) = confirm_permission(shot, system::screen_access)? else {
+                return Ok(None);
+            };
+            crate::compose::frame_png(&png, &style)
+                .map(Some)
+                .map_err(|error| CaptureError::Failed(format!("Cannot frame the window: {error}")))
+        }
+    });
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        let _ = cx.update(|cx| match result {
+            Ok(Some(framed)) => after_image(capture, &framed, cx),
+            Ok(None) => tracing::debug!("window capture cancelled"),
+            Err(CaptureError::Permission(detail)) => {
+                tracing::warn!(%detail, "Screen Recording permission is missing");
+                crate::windows::onboarding::open_or_focus(cx);
+            }
+            Err(error) => report_failure(&error.to_string(), cx),
+        });
+        drop(busy);
+    })
+    .detach();
+}
+
+/// Runs `screencapture -l` and reads the PNG back. Blocking.
+fn take_window_screenshot(path: &Path, window_id: u32) -> Result<Option<Vec<u8>>, CaptureError> {
+    let path = screencapture::window(path, window_id)?;
+    fs::read(path)
+        .map(Some)
+        .map_err(|error| CaptureError::Failed(format!("Cannot read capture: {error}")))
+}
+
+/// `png` is what the clipboard and the preview get: the capture itself, or
+/// for a window capture its framed export. The editor opens the file.
 fn after_image(capture: Capture, png: &[u8], cx: &mut App) {
     let store = cx.global::<Actions>().store.clone();
     store.register(capture.clone());
@@ -601,9 +654,15 @@ mod tests {
             confirm_permission(Ok(Some(vec![1])), unprobed),
             Ok(Some(png)) if png == [1]
         ));
-        assert!(matches!(confirm_permission(Ok(None), unprobed), Ok(None)));
         assert!(matches!(
-            confirm_permission(Err(CaptureError::Failed("invalid rect".into())), unprobed),
+            confirm_permission(Ok(None::<Vec<u8>>), unprobed),
+            Ok(None)
+        ));
+        assert!(matches!(
+            confirm_permission::<Vec<u8>>(
+                Err(CaptureError::Failed("invalid rect".into())),
+                unprobed
+            ),
             Err(CaptureError::Failed(_))
         ));
     }
