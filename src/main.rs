@@ -128,6 +128,9 @@ enum Command {
         /// Editor: show the recent captures rail with fixture captures.
         #[arg(long)]
         rail: bool,
+        /// Editor: a collage of the first N (2–4) fixture screenshots.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(2..=4))]
+        collage: Option<u8>,
         /// Region: a selection in progress, as "x,y,w,h" in points.
         #[arg(long)]
         drag: Option<String>,
@@ -278,6 +281,7 @@ fn main() -> Result<()> {
             loading,
             load_failed,
             rail,
+            collage,
             drag,
             image,
         } => {
@@ -303,6 +307,7 @@ fn main() -> Result<()> {
                     loading,
                     load_failed,
                     rail,
+                    collage: collage.map(usize::from),
                     drag,
                     image,
                 },
