@@ -1,9 +1,12 @@
 //! The editor (port of `renderer/src/windows/Editor.tsx` and `openEditor`
-//! in `Windows.ts`): a stage with the composition and its OCR text layer, a
-//! 300 pt sidebar of style controls, export, and keyboard shortcuts.
+//! in `Windows.ts`): a rail of recent captures, a stage with the composition
+//! and its OCR text layer, a 300 pt sidebar of style controls, export, and
+//! keyboard shortcuts.
+
+mod rail;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,12 +24,13 @@ use image::RgbaImage;
 
 use crate::app::CloseWindow;
 use crate::backgrounds::{self, BACKGROUNDS};
+use crate::capture_store::{Capture, CaptureKind};
 use crate::compose::{self, Layout, Source};
 use crate::desktop_ui::{
     ACCENT, ButtonVariant, CANVAS, INK, INK_SOFT, MUTED, PANEL, RADIUS_SWATCH, RISE_IN,
-    SECTION_GAP, SliderTrack, TEXT_2XS, TEXT_BASE, TEXT_SM, TEXT_XS, accent_soft, alpha, button,
-    ease_out_soft, kbd, line, mix_color, section, segmented, slider, toast, window_frame,
-    window_options,
+    SECTION_GAP, SliderTrack, TEXT_2XS, TEXT_BASE, TEXT_SM, TEXT_XS, TRAFFIC_LIGHT_INSET,
+    accent_soft, alpha, button, ease_out_soft, kbd, line, mix_color, section, segmented, slider,
+    titlebar_toggle, toast, window_frame, window_options,
 };
 use crate::ocr::TextLayout;
 use crate::settings::{AspectRatio, BackgroundId, EditorStyle};
@@ -41,6 +45,9 @@ const SHIMMER: Duration = Duration::from_millis(1600);
 /// A drag must travel this far before it selects text.
 const SELECT_THRESHOLD: f32 = 2.0;
 const SWATCH_PIXELS: u32 = 96;
+/// The rail toggle sits 12 pt right of the rail, or of the traffic lights.
+const TOGGLE_GAP: f32 = 12.0;
+const TRAFFIC_LIGHTS_WIDTH: f32 = 60.0;
 
 const RATIOS: [(AspectRatio, &str); 5] = [
     (AspectRatio::Auto, "Auto"),
@@ -57,6 +64,13 @@ pub trait EditorHost {
     fn save_style(&self, style: &EditorStyle, cx: &mut App);
     fn images_directory(&self, cx: &App) -> PathBuf;
     fn recognize(&self, id: &str, cx: &mut App) -> Task<Result<Arc<TextLayout>, SharedString>>;
+    /// Recent captures for the rail, newest first.
+    fn history(&self, cx: &App) -> Vec<Capture>;
+    /// How to load an image the rail switches to.
+    fn load(&self, capture: &Capture) -> Load;
+    /// Opens a recording from the rail, as the preview card does.
+    fn reveal(&self, path: &Path);
+    fn save_rail(&self, shown: bool, cx: &mut App);
 }
 
 /// Where the screenshot comes from.
@@ -165,6 +179,21 @@ pub fn open(
     Ok(handle)
 }
 
+/// Refreshes every editor's rail after a capture is taken or pruned.
+pub fn history_changed(cx: &mut App) {
+    let mut handles: Vec<WindowHandle<EditorWindow>> = cx
+        .default_global::<EditorWindows>()
+        .0
+        .values()
+        .copied()
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    handles.retain(|handle| seen.insert(handle.window_id()));
+    for handle in handles {
+        let _ = handle.update(cx, |view, _, cx| view.reload_history(cx));
+    }
+}
+
 /// `min(1240, wa.w − 80) × min(800, wa.h − 80)`, centred on the work area of
 /// the display under the pointer.
 fn placement(cx: &App) -> Option<(gpui::DisplayId, Bounds<Pixels>)> {
@@ -206,6 +235,12 @@ fn display_scale(stage: gpui::Size<Pixels>, layout: &Layout) -> f32 {
 pub struct EditorWindow {
     focus: FocusHandle,
     host: Rc<dyn EditorHost>,
+    /// The captures this window shows: one today; collage mode (#14) will
+    /// allow several.
+    open: Vec<String>,
+    rail: bool,
+    history: Vec<Capture>,
+    thumbs: HashMap<String, rail::Thumb>,
     content: Content,
     style: EditorStyle,
     highlight: bool,
@@ -225,6 +260,7 @@ pub struct EditorWindow {
     colors: Option<Task<()>>,
     geometry: Geometry,
     _load: Option<Task<()>>,
+    _ocr: Task<()>,
 }
 
 impl EditorWindow {
@@ -237,9 +273,45 @@ impl EditorWindow {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
-        let style = crate::settings::model::SettingsModel::try_global(cx)
-            .map(|settings| settings.read(cx).settings().editor.clone())
+        let settings = crate::settings::model::SettingsModel::try_global(cx)
+            .map(|settings| settings.read(cx).settings().clone())
             .unwrap_or_default();
+        let history = host.history(cx);
+        let mut this = Self {
+            focus,
+            host,
+            open: Vec::new(),
+            rail: settings.editor_rail,
+            history,
+            thumbs: HashMap::new(),
+            content: Content::Loading,
+            style: settings.editor,
+            highlight: false,
+            ocr: Ocr::Loading,
+            selection: None,
+            press: None,
+            raster: None,
+            requested: None,
+            render: None,
+            toast: None,
+            toasts: 0,
+            toast_timer: None,
+            persist: None,
+            slider: None,
+            tracks: Default::default(),
+            swatches: HashMap::new(),
+            colors: None,
+            geometry: Geometry::default(),
+            _load: None,
+            _ocr: Task::ready(()),
+        };
+        this.show_capture(id, load, cx);
+        this
+    }
+
+    /// Loads a capture into this window and recognises its text. The style
+    /// and the highlight toggle carry over; the text selection does not.
+    fn show_capture(&mut self, id: String, load: Load, cx: &mut Context<Self>) {
         let (content, load_task) = match load {
             Load::Ready(source, inset) => (Content::Ready { source, inset }, None),
             Load::Pending => (Content::Loading, None),
@@ -266,8 +338,8 @@ impl EditorWindow {
                 (Content::Loading, Some(task))
             }
         };
-        let ocr = host.recognize(&id, cx);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+        let ocr = self.host.recognize(&id, cx);
+        self._ocr = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = ocr.await;
             let _ = this.update(cx, |this, cx| {
                 this.ocr = match result {
@@ -282,31 +354,97 @@ impl EditorWindow {
                 };
                 cx.notify();
             });
-        })
-        .detach();
-        Self {
-            focus,
-            host,
-            content,
-            style,
-            highlight: false,
-            ocr: Ocr::Loading,
-            selection: None,
-            press: None,
-            raster: None,
-            requested: None,
-            render: None,
-            toast: None,
-            toasts: 0,
-            toast_timer: None,
-            persist: None,
-            slider: None,
-            tracks: Default::default(),
-            swatches: HashMap::new(),
-            colors: None,
-            geometry: Geometry::default(),
-            _load: load_task,
+        });
+        self.open = vec![id];
+        self.content = content;
+        self._load = load_task;
+        self.ocr = Ocr::Loading;
+        self.selection = None;
+        self.press = None;
+        self.raster = None;
+        self.requested = None;
+        self.render = None;
+        cx.notify();
+    }
+
+    /// A rail click: switches this window to an image, unless another
+    /// window already shows it, which is focused instead. Recordings open
+    /// the way the preview card opens them.
+    fn pick(&mut self, capture: &Capture, window: &mut Window, cx: &mut Context<Self>) {
+        if capture.kind == CaptureKind::Video {
+            self.host.reveal(&capture.path);
+            return;
         }
+        if self.open.contains(&capture.id) {
+            return;
+        }
+        let this_window = window.window_handle().window_id();
+        let other = cx
+            .default_global::<EditorWindows>()
+            .0
+            .get(&capture.id)
+            .copied()
+            .filter(|handle| handle.window_id() != this_window);
+        if let Some(other) = other
+            && other
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            cx.activate(true);
+            return;
+        }
+        // This window now answers for the new capture only.
+        let windows = &mut cx.default_global::<EditorWindows>().0;
+        windows.retain(|_, handle| handle.window_id() != this_window);
+        if let Some(handle) = window.window_handle().downcast::<EditorWindow>() {
+            windows.insert(capture.id.clone(), handle);
+        }
+        let load = self.host.load(capture);
+        self.show_capture(capture.id.clone(), load, cx);
+    }
+
+    fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail = !self.rail;
+        self.host.save_rail(self.rail, cx);
+        cx.notify();
+    }
+
+    /// `ss preview editor --rail`.
+    pub fn set_rail(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.rail = shown;
+        cx.notify();
+    }
+
+    fn reload_history(&mut self, cx: &mut Context<Self>) {
+        self.history = self.host.history(cx);
+        cx.notify();
+    }
+
+    /// Decodes the thumbnails the rail has not asked for yet.
+    fn request_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let missing: Vec<Capture> = self
+            .history
+            .iter()
+            .filter(|capture| !self.thumbs.contains_key(&capture.id))
+            .cloned()
+            .collect();
+        for capture in missing {
+            self.thumbs.insert(capture.id.clone(), rail::Thumb::Loading);
+            let id = capture.id.clone();
+            let task = cx.background_spawn(async move { rail::load(&capture) });
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let thumb = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.thumbs.insert(id, thumb);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn rail_width(&self) -> f32 {
+        if self.rail { rail::RAIL_WIDTH } else { 0.0 }
     }
 
     /// `ss preview editor`: highlight, a selected line, a toast.
@@ -500,6 +638,7 @@ impl EditorWindow {
         let key = keystroke.key.as_str();
         if modifiers.platform {
             match key {
+                "b" if !modifiers.shift => self.toggle_rail(cx),
                 "c" if modifiers.shift => self.copy_all_text(cx),
                 "c" => self.copy(window, cx),
                 "s" => self.save(modifiers.shift, cx),
@@ -755,7 +894,9 @@ impl EditorWindow {
 
     fn render_loading(&self) -> AnyElement {
         div()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .child(
                 div()
@@ -793,8 +934,9 @@ impl EditorWindow {
     ) -> AnyElement {
         let layout = compose::compute_layout(&self.style, source.width(), source.height());
         let viewport = window.viewport_size();
+        let rail_width = px(self.rail_width());
         let stage = size(
-            viewport.width - px(SIDEBAR_WIDTH),
+            viewport.width - px(SIDEBAR_WIDTH) - rail_width,
             viewport.height - px(HEADER_HEIGHT + FOOTER_HEIGHT),
         );
         let scale = display_scale(stage, &layout);
@@ -807,7 +949,7 @@ impl EditorWindow {
             (stage.height - composition.height) / 2.0,
         );
         self.geometry = Geometry {
-            origin: point(local.x, local.y + px(HEADER_HEIGHT)),
+            origin: point(local.x + rail_width, local.y + px(HEADER_HEIGHT)),
             display_scale: scale,
         };
         self.request_raster(scale, window.scale_factor(), cx);
@@ -1259,7 +1401,9 @@ impl Render for EditorWindow {
         let body = match &self.content {
             Content::Loading => self.render_loading(),
             Content::Failed => div()
-                .size_full()
+                .flex_1()
+                .min_w_0()
+                .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1273,7 +1417,9 @@ impl Render for EditorWindow {
                 let footer = self.render_footer(cx, window);
                 let sidebar = self.render_sidebar(inset, cx);
                 div()
-                    .size_full()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
                     .child(
                         div()
@@ -1302,8 +1448,35 @@ impl Render for EditorWindow {
                     .into_any_element()
             }
         };
+        let rail = self.rail.then(|| {
+            self.request_thumbnails(cx);
+            let this = cx.entity().downgrade();
+            let pick: rail::Pick = Rc::new(move |capture, window, cx| {
+                let _ = this.update(cx, |this, cx| this.pick(capture, window, cx));
+            });
+            let rows = rail::rows(&self.history, &jiff::Zoned::now());
+            rail::render(&rows, &self.thumbs, &self.open, pick)
+        });
+        let toggle_left = if self.rail {
+            rail::RAIL_WIDTH + TOGGLE_GAP
+        } else {
+            TRAFFIC_LIGHT_INSET + TRAFFIC_LIGHTS_WIDTH + TOGGLE_GAP
+        };
+        let toggle = div()
+            .absolute()
+            .left(px(toggle_left))
+            .top(px((HEADER_HEIGHT
+                - crate::desktop_ui::TOOLBAR_TOGGLE_HEIGHT)
+                / 2.0))
+            .child(
+                titlebar_toggle("rail-toggle", "sidebar.left", "⌘B", self.rail)
+                    .debug_selector(|| "rail-toggle".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx))),
+            );
         frame
+            .children(rail)
             .child(body)
+            .child(toggle)
             .when_some(self.toast.clone(), |frame, (generation, message)| {
                 frame.child(toast(generation, message))
             })
@@ -1355,6 +1528,34 @@ impl EditorHost for AppEditorHost {
             None => Task::ready(Err("This capture is no longer available.".into())),
         }
     }
+
+    fn history(&self, cx: &App) -> Vec<Capture> {
+        crate::actions::history(cx)
+    }
+
+    fn load(&self, capture: &Capture) -> Load {
+        Load::Path(capture.path.clone())
+    }
+
+    fn reveal(&self, path: &Path) {
+        crate::actions::reveal(path);
+    }
+
+    fn save_rail(&self, shown: bool, cx: &mut App) {
+        let settings = crate::settings::model::SettingsModel::global(cx);
+        let result = settings.update(cx, |model, cx| {
+            model.update(
+                crate::settings::SettingsPatch {
+                    editor_rail: Some(shown),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        if let Err(error) = result {
+            tracing::error!(%error, "could not save the rail setting");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1371,6 +1572,46 @@ mod tests {
         pngs: RefCell<Vec<usize>>,
         texts: RefCell<Vec<String>>,
         saved: RefCell<Vec<EditorStyle>>,
+        history: RefCell<Vec<Capture>>,
+        recognized: RefCell<Vec<String>>,
+        revealed: RefCell<Vec<PathBuf>>,
+        rails: RefCell<Vec<bool>>,
+    }
+
+    impl FakeHost {
+        /// Images `ids` (newest first) plus a recording `v` after the first.
+        fn with_history(ids: &[&str]) -> Self {
+            let mut history: Vec<Capture> = ids
+                .iter()
+                .map(|id| Capture {
+                    id: id.to_string(),
+                    kind: CaptureKind::Image,
+                    path: PathBuf::from(format!("/nonexistent/{id}.png")),
+                })
+                .collect();
+            history.insert(
+                1,
+                Capture {
+                    id: "v".into(),
+                    kind: CaptureKind::Video,
+                    path: PathBuf::from("/nonexistent/v.mov"),
+                },
+            );
+            Self {
+                history: RefCell::new(history),
+                ..Self::default()
+            }
+        }
+    }
+
+    /// Each capture loads as a solid image whose width tells them apart.
+    fn source_for(id: &str) -> Arc<Source> {
+        let width = 100 + 10 * u32::from(id.as_bytes()[0] - b'a');
+        Arc::new(Source::from_rgba(RgbaImage::from_pixel(
+            width,
+            80,
+            image::Rgba([40, 80, 120, 255]),
+        )))
     }
 
     impl EditorHost for FakeHost {
@@ -1392,7 +1633,24 @@ mod tests {
             std::env::temp_dir()
         }
 
-        fn recognize(&self, _: &str, _: &mut App) -> Task<Result<Arc<TextLayout>, SharedString>> {
+        fn history(&self, _: &App) -> Vec<Capture> {
+            self.history.borrow().clone()
+        }
+
+        fn load(&self, capture: &Capture) -> Load {
+            Load::Ready(source_for(&capture.id), [255, 255, 255])
+        }
+
+        fn reveal(&self, path: &Path) {
+            self.revealed.borrow_mut().push(path.to_path_buf());
+        }
+
+        fn save_rail(&self, shown: bool, _: &mut App) {
+            self.rails.borrow_mut().push(shown);
+        }
+
+        fn recognize(&self, id: &str, _: &mut App) -> Task<Result<Arc<TextLayout>, SharedString>> {
+            self.recognized.borrow_mut().push(id.into());
             let word = |text: &str, x: f64| TextBox {
                 text: text.into(),
                 x,
@@ -1418,12 +1676,15 @@ mod tests {
     fn open(
         cx: &mut TestAppContext,
     ) -> (Rc<FakeHost>, Entity<EditorWindow>, &mut VisualTestContext) {
-        let host = Rc::new(FakeHost::default());
-        let source = Arc::new(Source::from_rgba(RgbaImage::from_pixel(
-            120,
-            80,
-            image::Rgba([40, 80, 120, 255]),
-        )));
+        open_with(cx, FakeHost::default())
+    }
+
+    fn open_with(
+        cx: &mut TestAppContext,
+        host: FakeHost,
+    ) -> (Rc<FakeHost>, Entity<EditorWindow>, &mut VisualTestContext) {
+        let host = Rc::new(host);
+        let source = source_for("a");
         let editor_host: Rc<dyn EditorHost> = host.clone();
         let (view, cx) = cx.add_window_view(|window, cx| {
             EditorWindow::new(
@@ -1561,6 +1822,159 @@ mod tests {
         host: Rc<dyn EditorHost>,
     ) -> WindowHandle<EditorWindow> {
         super::open(id, Load::Ready(source, [0; 3]), host, false, cx).unwrap()
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not on screen"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn contains(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
+        outer.left() <= inner.left()
+            && inner.right() <= outer.right()
+            && outer.top() <= inner.top()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    fn shown(view: &Entity<EditorWindow>, cx: &mut VisualTestContext) -> (Vec<String>, u32) {
+        view.read_with(cx, |view, _| {
+            let width = view.ready().map_or(0, |(source, _)| source.width());
+            (view.open.clone(), width)
+        })
+    }
+
+    #[gpui::test]
+    fn the_rail_is_96pt_and_shrinks_the_stage(cx: &mut TestAppContext) {
+        let (host, view, cx) = open_with(cx, FakeHost::with_history(&["a", "b"]));
+        let rail = cx.debug_bounds("rail").expect("the rail shows by default");
+        assert_eq!(rail.size.width, px(96.0));
+        assert_eq!(rail.origin.x, px(0.0));
+        let stage = cx.debug_bounds("stage").unwrap();
+        assert_eq!(stage.origin.x, px(96.0));
+        assert_eq!(stage.size.width, px(1240.0 - 300.0 - 96.0));
+        // Mouse mapping follows the stage.
+        let composition = cx.debug_bounds("composition").unwrap();
+        let origin = view.read_with(cx, |view, _| view.geometry.origin);
+        assert_eq!(origin.x, composition.origin.x);
+
+        key(cx, "cmd-b");
+        // GPUI keeps stale debug bounds, so the stage width shows the rail went.
+        assert!(!view.read_with(cx, |view, _| view.rail));
+        assert_eq!(cx.debug_bounds("stage").unwrap().size.width, px(940.0));
+        assert_eq!(*host.rails.borrow(), [false]);
+        // The toggle moves next to the traffic lights.
+        assert!(cx.debug_bounds("rail-toggle").unwrap().left() >= px(78.0));
+
+        click(cx, "rail-toggle");
+        assert_eq!(cx.debug_bounds("rail").unwrap().size.width, px(96.0));
+        assert_eq!(*host.rails.borrow(), [false, true]);
+    }
+
+    #[gpui::test]
+    fn the_open_capture_has_the_selection_ring(cx: &mut TestAppContext) {
+        let (_, _, cx) = open_with(cx, FakeHost::with_history(&["b", "a", "c"]));
+        let ring = cx.debug_bounds("rail-selected").unwrap();
+        assert!(contains(cx.debug_bounds("rail-item-a").unwrap(), ring));
+        assert!(!contains(cx.debug_bounds("rail-item-b").unwrap(), ring));
+        // Newest first: b above the recording above a.
+        let top = |cx: &mut VisualTestContext, selector| cx.debug_bounds(selector).unwrap().top();
+        assert!(top(cx, "rail-item-b") < top(cx, "rail-item-v"));
+        assert!(top(cx, "rail-item-v") < top(cx, "rail-item-a"));
+    }
+
+    #[gpui::test]
+    fn clicking_the_rail_switches_captures(cx: &mut TestAppContext) {
+        let (host, view, cx) = open_with(cx, FakeHost::with_history(&["b", "a"]));
+        key(cx, "h");
+        view.update(cx, |view, _| view.selection = Some(Selection::word(0)));
+        key(cx, "2");
+
+        click(cx, "rail-item-b");
+        assert_eq!(shown(&view, cx), (vec!["b".to_string()], 110));
+        assert_eq!(*host.recognized.borrow(), ["a", "b"]);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selection, None, "the text selection is per capture");
+            assert!(view.highlight, "the highlight toggle carries over");
+            assert_eq!(view.style.background, BackgroundId::Cool);
+            assert!(matches!(view.ocr, Ocr::Ready { .. }));
+        });
+        let ring = cx.debug_bounds("rail-selected").unwrap();
+        assert!(contains(cx.debug_bounds("rail-item-b").unwrap(), ring));
+
+        // A recording opens like the preview card opens it.
+        click(cx, "rail-item-v");
+        assert_eq!(
+            *host.revealed.borrow(),
+            [PathBuf::from("/nonexistent/v.mov")]
+        );
+        assert_eq!(shown(&view, cx).0, ["b"]);
+    }
+
+    #[gpui::test]
+    fn the_rail_keeps_one_window_per_capture(cx: &mut TestAppContext) {
+        let host = Rc::new(FakeHost::with_history(&["c", "b", "a"]));
+        let dyn_host: Rc<dyn EditorHost> = host.clone();
+        let first = cx.update(|cx| open_window(cx, "a", source_for("a"), dyn_host.clone()));
+        let second = cx.update(|cx| open_window(cx, "b", source_for("b"), dyn_host.clone()));
+        let cx = &mut VisualTestContext::from_window(first.into(), cx);
+        cx.run_until_parked();
+
+        // b is open elsewhere: focus that window, keep this one on a.
+        click(cx, "rail-item-b");
+        let open = |cx: &mut VisualTestContext, handle: WindowHandle<EditorWindow>| {
+            cx.cx.update(|cx| handle.read(cx).unwrap().open.clone())
+        };
+        assert_eq!(open(cx, first), ["a"]);
+        assert_eq!(open(cx, second), ["b"]);
+        assert_eq!(
+            cx.cx
+                .update(|cx| cx.active_window().map(|window| window.window_id())),
+            Some(second.window_id()),
+            "the window showing b is focused"
+        );
+
+        // Switching hands the registry entry over: c focuses this window,
+        // and a opens a new one.
+        click(cx, "rail-item-c");
+        assert_eq!(open(cx, first), ["c"]);
+        let c = cx
+            .cx
+            .update(|cx| open_window(cx, "c", source_for("c"), dyn_host.clone()));
+        assert_eq!(c, first);
+        let a = cx
+            .cx
+            .update(|cx| open_window(cx, "a", source_for("a"), dyn_host.clone()));
+        assert_ne!(a, first);
+        assert_ne!(a, second);
+        assert_eq!(cx.cx.update(|cx| cx.windows().len()), 3);
+    }
+
+    #[gpui::test]
+    fn new_captures_appear_at_the_top_of_open_rails(cx: &mut TestAppContext) {
+        let host = Rc::new(FakeHost::with_history(&["b", "a"]));
+        let dyn_host: Rc<dyn EditorHost> = host.clone();
+        let window = cx.update(|cx| open_window(cx, "a", source_for("a"), dyn_host));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rail-item-d").is_none());
+
+        host.history.borrow_mut().insert(
+            0,
+            Capture {
+                id: "d".into(),
+                kind: CaptureKind::Image,
+                path: PathBuf::from("/nonexistent/d.png"),
+            },
+        );
+        cx.cx.update(history_changed);
+        cx.run_until_parked();
+        let d = cx
+            .debug_bounds("rail-item-d")
+            .expect("the new capture is listed");
+        assert!(d.top() < cx.debug_bounds("rail-item-b").unwrap().top());
     }
 
     #[gpui::test]
