@@ -375,6 +375,10 @@ impl PreviewView {
                 )
         });
 
+        // GPUI hit-tests through stacked elements, so each control stops the
+        // press: otherwise the thumbnail under it also clicks (opening the
+        // editor) or starts a drag. `occlude` would also unhover the card and
+        // hide the controls.
         let hover_controls = hovered.then(|| {
             let close = div()
                 .id("dismiss")
@@ -395,6 +399,7 @@ impl PreviewView {
                         .color(rgb(INK_SOFT))
                         .weight(gpui_symbols::SymbolWeight::Bold),
                 )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)));
             let actions = div()
                 .absolute()
@@ -500,6 +505,7 @@ fn action_button(id: &'static str, label: &'static str) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || format!("preview-{id}"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .h(px(28.0))
         .flex_1()
         .flex()
@@ -810,6 +816,35 @@ mod tests {
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(host.edited.get(), 1);
+        assert_eq!(phase(&view, cx), Phase::Out);
+    }
+
+    /// The controls sit on the thumbnail, whose click opens the editor.
+    #[gpui::test]
+    fn controls_do_not_click_through_to_the_thumbnail(cx: &mut TestAppContext) {
+        let host = Rc::new(FakeHost::default());
+        let (view, cx) = open(cx, host.clone());
+        // The real window, so the thumbnail lies under every control.
+        let frame = window_frame(Rect::new(0.0, 0.0, 1512.0, 982.0), 1601, 948);
+        cx.simulate_resize(size(px(frame.width as f32), px(frame.height as f32)));
+        view.update(cx, |view, cx| view.show(payload("a"), cx));
+        view.update(cx, |view, cx| view.set_hovered(true, cx));
+        cx.run_until_parked();
+        // Animations run on wall-clock time; let the card slide fully in.
+        std::thread::sleep(SLIDE_IN + HOVER_TRANSITION);
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        let copy = cx.debug_bounds("preview-copy-text").unwrap();
+        cx.simulate_click(copy.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(host.edited.get(), 0, "Copy text opened the editor");
+        assert_eq!(phase(&view, cx), Phase::In);
+
+        let dismiss = cx.debug_bounds("preview-dismiss").unwrap();
+        cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(host.edited.get(), 0, "the close button opened the editor");
         assert_eq!(phase(&view, cx), Phase::Out);
     }
 }
