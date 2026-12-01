@@ -39,6 +39,10 @@ pub enum Action {
     RecordScreen,
     StopRecording,
     OpenLast,
+    /// The capture HUD (#10).
+    OpenHud,
+    /// Captures the focused window (#9).
+    CaptureWindow,
     OpenFolder(Folder),
     OpenOnboarding,
     OpenSettings,
@@ -59,6 +63,8 @@ impl From<ShortcutAction> for Action {
             ShortcutAction::RecordArea => Self::RecordArea,
             ShortcutAction::RecordScreen => Self::RecordScreen,
             ShortcutAction::OpenLast => Self::OpenLast,
+            ShortcutAction::CaptureHud => Self::OpenHud,
+            ShortcutAction::CaptureWindow => Self::CaptureWindow,
         }
     }
 }
@@ -141,6 +147,10 @@ pub fn perform(action: Action, cx: &mut App) {
         Action::RecordScreen => toggle_recording(false, cx),
         Action::StopRecording => stop_recording(cx),
         Action::OpenLast => open_last(cx),
+        // TODO(#10): open the capture HUD here.
+        Action::OpenHud => tracing::info!("the capture HUD is not implemented yet"),
+        // TODO(#9): capture the focused window here.
+        Action::CaptureWindow => tracing::info!("window capture is not implemented yet"),
         Action::OpenFolder(folder) => open_folder(folder, cx),
         Action::OpenOnboarding => crate::windows::onboarding::open_or_focus(cx),
         Action::OpenSettings => {
@@ -555,5 +565,10 @@ mod tests {
             Action::CaptureArea
         );
         assert_eq!(Action::from(ShortcutAction::OpenLast), Action::OpenLast);
+        assert_eq!(Action::from(ShortcutAction::CaptureHud), Action::OpenHud);
+        assert_eq!(
+            Action::from(ShortcutAction::CaptureWindow),
+            Action::CaptureWindow
+        );
     }
 }

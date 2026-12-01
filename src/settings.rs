@@ -63,15 +63,20 @@ pub enum ShortcutAction {
     RecordArea,
     RecordScreen,
     OpenLast,
+    CaptureHud,
+    CaptureWindow,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 5] = [
+    /// In `settings.json` order. Hotkey ids are indexes into this list.
+    pub const ALL: [Self; 7] = [
         Self::CaptureArea,
         Self::CaptureScreen,
         Self::RecordArea,
         Self::RecordScreen,
         Self::OpenLast,
+        Self::CaptureHud,
+        Self::CaptureWindow,
     ];
 }
 
@@ -131,6 +136,9 @@ pub struct Shortcuts {
     pub record_area: String,
     pub record_screen: String,
     pub open_last: String,
+    pub capture_hud: String,
+    /// No default in either preset: `""` until the user records one.
+    pub capture_window: String,
 }
 
 impl Default for Shortcuts {
@@ -147,6 +155,8 @@ impl Shortcuts {
             ShortcutAction::RecordArea => &self.record_area,
             ShortcutAction::RecordScreen => &self.record_screen,
             ShortcutAction::OpenLast => &self.open_last,
+            ShortcutAction::CaptureHud => &self.capture_hud,
+            ShortcutAction::CaptureWindow => &self.capture_window,
         }
     }
 
@@ -157,6 +167,8 @@ impl Shortcuts {
             ShortcutAction::RecordArea => &mut self.record_area,
             ShortcutAction::RecordScreen => &mut self.record_screen,
             ShortcutAction::OpenLast => &mut self.open_last,
+            ShortcutAction::CaptureHud => &mut self.capture_hud,
+            ShortcutAction::CaptureWindow => &mut self.capture_window,
         };
         *slot = accelerator.into();
     }
@@ -170,6 +182,8 @@ impl Shortcuts {
             record_area: field(object, "recordArea", default.record_area),
             record_screen: field(object, "recordScreen", default.record_screen),
             open_last: field(object, "openLast", default.open_last),
+            capture_hud: field(object, "captureHud", default.capture_hud),
+            capture_window: field(object, "captureWindow", default.capture_window),
         }
     }
 }
@@ -195,6 +209,7 @@ impl ShortcutPreset {
             record_area,
             record_screen,
             open_last,
+            capture_hud,
         ] = match self {
             Self::System => [
                 "Shift+Command+3",
@@ -202,6 +217,7 @@ impl ShortcutPreset {
                 "Shift+Command+5",
                 "Alt+Shift+Command+5",
                 "Alt+Shift+Command+4",
+                "Shift+Command+2",
             ],
             Self::Alongside => [
                 "Control+Shift+3",
@@ -209,6 +225,7 @@ impl ShortcutPreset {
                 "Control+Shift+5",
                 "Control+Alt+Shift+5",
                 "Control+Alt+Shift+4",
+                "Control+Shift+2",
             ],
         };
         Shortcuts {
@@ -217,6 +234,8 @@ impl ShortcutPreset {
             record_area: record_area.into(),
             record_screen: record_screen.into(),
             open_last: open_last.into(),
+            capture_hud: capture_hud.into(),
+            capture_window: String::new(),
         }
     }
 }
@@ -476,7 +495,9 @@ mod tests {
                 "captureScreen": "Control+Shift+3",
                 "recordArea": "Control+Shift+5",
                 "recordScreen": "Control+Alt+Shift+5",
-                "openLast": "Control+Alt+Shift+4"
+                "openLast": "Control+Alt+Shift+4",
+                "captureHud": "Control+Shift+2",
+                "captureWindow": ""
             },
             "editor": {
                 "padding": 36,
@@ -505,7 +526,12 @@ mod tests {
         assert_eq!(system.record_area, "Shift+Command+5");
         assert_eq!(system.record_screen, "Alt+Shift+Command+5");
         assert_eq!(system.open_last, "Alt+Shift+Command+4");
-        assert_eq!(Shortcuts::default(), ShortcutPreset::Alongside.shortcuts());
+        assert_eq!(system.capture_hud, "Shift+Command+2");
+        assert_eq!(system.capture_window, "");
+        let alongside = ShortcutPreset::Alongside.shortcuts();
+        assert_eq!(alongside.capture_hud, "Control+Shift+2");
+        assert_eq!(alongside.capture_window, "");
+        assert_eq!(Shortcuts::default(), alongside);
         for preset in [ShortcutPreset::System, ShortcutPreset::Alongside] {
             let shortcuts = preset.shortcuts();
             assert_eq!(repair_shortcuts(&shortcuts), shortcuts);
@@ -515,7 +541,14 @@ mod tests {
     #[test]
     fn round_trips_the_real_settings_file() {
         let settings = Settings::from_json(REAL_SETTINGS).unwrap();
-        assert_eq!(settings.shortcuts, ShortcutPreset::System.shortcuts());
+        // Written before the HUD and window shortcuts existed: they take the defaults.
+        assert_eq!(
+            settings.shortcuts,
+            Shortcuts {
+                capture_hud: "Control+Shift+2".into(),
+                ..ShortcutPreset::System.shortcuts()
+            }
+        );
         assert_eq!(
             settings.editor,
             EditorStyle {
@@ -533,7 +566,10 @@ mod tests {
         assert_eq!(settings.recordings_directory, None);
         assert!(settings.onboarded);
 
-        let original: Value = serde_json::from_str(REAL_SETTINGS).unwrap();
+        let mut original: Value = serde_json::from_str(REAL_SETTINGS).unwrap();
+        let shortcuts = original["shortcuts"].as_object_mut().unwrap();
+        shortcuts.insert("captureHud".into(), json!("Control+Shift+2"));
+        shortcuts.insert("captureWindow".into(), json!(""));
         assert_eq!(
             serde_json::from_str::<Value>(&settings.to_json()).unwrap(),
             original
@@ -546,7 +582,9 @@ mod tests {
     "captureScreen": "Shift+Command+3",
     "recordArea": "Shift+Command+5",
     "recordScreen": "Alt+Shift+Command+5",
-    "openLast": "Alt+Shift+Command+4"
+    "openLast": "Alt+Shift+Command+4",
+    "captureHud": "Control+Shift+2",
+    "captureWindow": ""
   },
   "editor": {
     "padding": 42,
@@ -718,6 +756,8 @@ mod tests {
             record_area: "Command+Shift+5".into(),
             record_screen: String::new(),
             open_last: "Shift+L".into(),
+            capture_hud: "Alt+Shift+2".into(),
+            capture_window: "Alt+W".into(),
         };
         let repaired = repair_shortcuts(&shortcuts);
         assert_eq!(repaired.capture_area, "Control+Shift+4");
@@ -725,6 +765,67 @@ mod tests {
         assert_eq!(repaired.record_area, "Command+Shift+5");
         assert_eq!(repaired.record_screen, "");
         assert_eq!(repaired.open_last, "Control+Alt+Shift+4");
+        assert_eq!(repaired.capture_hud, "Control+Shift+2");
+        // No default to fall back to: an unusable window shortcut is cleared.
+        assert_eq!(repaired.capture_window, "");
+    }
+
+    #[test]
+    fn repair_leaves_an_unset_window_shortcut_unset() {
+        let shortcuts = ShortcutPreset::System.shortcuts();
+        assert_eq!(shortcuts.capture_window, "");
+        assert_eq!(repair_shortcuts(&shortcuts).capture_window, "");
+    }
+
+    #[test]
+    fn hud_and_window_shortcuts_round_trip_after_open_last() {
+        let mut settings = Settings::default();
+        settings
+            .shortcuts
+            .set(ShortcutAction::CaptureHud, "Shift+Command+2");
+        settings
+            .shortcuts
+            .set(ShortcutAction::CaptureWindow, "Control+Shift+W");
+        let text = settings.to_json();
+        assert!(text.starts_with(
+            r#"{
+  "shortcuts": {
+    "captureArea": "Control+Shift+4",
+    "captureScreen": "Control+Shift+3",
+    "recordArea": "Control+Shift+5",
+    "recordScreen": "Control+Alt+Shift+5",
+    "openLast": "Control+Alt+Shift+4",
+    "captureHud": "Shift+Command+2",
+    "captureWindow": "Control+Shift+W"
+  },
+  "editor": {"#
+        ));
+        assert_eq!(Settings::from_json(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn invalid_hud_and_window_shortcuts_fall_back() {
+        let settings = Settings::from_json(
+            r#"{"shortcuts":{"captureHud":2,"captureWindow":["W"],"openLast":"F5"}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.shortcuts.capture_hud, "Control+Shift+2");
+        assert_eq!(settings.shortcuts.capture_window, "");
+        assert_eq!(settings.shortcuts.open_last, "F5");
+    }
+
+    #[test]
+    fn files_without_the_new_shortcuts_load_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, REAL_SETTINGS).unwrap();
+
+        let loaded = read(&path);
+        assert!(!loaded.repaired);
+        assert_eq!(loaded.settings.shortcuts.capture_hud, "Control+Shift+2");
+        assert_eq!(loaded.settings.shortcuts.capture_window, "");
+        assert_eq!(load(&path), loaded.settings);
+        assert_eq!(fs::read_to_string(&path).unwrap(), REAL_SETTINGS);
     }
 
     #[test]

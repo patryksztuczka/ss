@@ -281,7 +281,8 @@ mod tests {
             let (planned, failed) = plan(&preset.shortcuts());
             assert!(failed.is_empty());
             let actions: Vec<_> = planned.iter().map(|(action, _)| *action).collect();
-            assert_eq!(actions, ShortcutAction::ALL);
+            // Window capture has no default, so it is not registered.
+            assert_eq!(actions, ShortcutAction::ALL[..6]);
         }
         let (planned, _) = plan(&ShortcutPreset::System.shortcuts());
         let (_, capture_area) = &planned[0];
@@ -297,16 +298,26 @@ mod tests {
             record_area: "Command+Banana".into(),
             record_screen: "Control+Shift+5".into(),
             open_last: "F5".into(),
+            capture_hud: "Control+Shift+2".into(),
+            capture_window: "Alt+W".into(),
         };
         let (planned, failed) = plan(&shortcuts);
         let actions: Vec<_> = planned.iter().map(|(action, _)| *action).collect();
         assert_eq!(
             actions,
-            [ShortcutAction::RecordScreen, ShortcutAction::OpenLast]
+            [
+                ShortcutAction::RecordScreen,
+                ShortcutAction::OpenLast,
+                ShortcutAction::CaptureHud
+            ]
         );
         assert_eq!(
             failed,
-            [ShortcutAction::CaptureScreen, ShortcutAction::RecordArea]
+            [
+                ShortcutAction::CaptureScreen,
+                ShortcutAction::RecordArea,
+                ShortcutAction::CaptureWindow
+            ]
         );
     }
 
