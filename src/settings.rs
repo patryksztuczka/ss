@@ -266,7 +266,7 @@ pub fn repair_shortcuts(shortcuts: &Shortcuts) -> Shortcuts {
     repaired
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub shortcuts: Shortcuts,
@@ -278,6 +278,23 @@ pub struct Settings {
     pub recordings_directory: Option<String>,
     /// Set once the setup guide has been completed (or skipped).
     pub onboarded: bool,
+    /// Whether the editor shows its recent captures rail. Not an Electron
+    /// field; Electron ignores it.
+    pub editor_rail: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            shortcuts: Shortcuts::default(),
+            editor: EditorStyle::default(),
+            after_capture: AfterCapture::default(),
+            images_directory: None,
+            recordings_directory: None,
+            onboarded: false,
+            editor_rail: true,
+        }
+    }
 }
 
 impl Settings {
@@ -303,6 +320,7 @@ impl Settings {
                 default.recordings_directory,
             ),
             onboarded: field(object, "onboarded", default.onboarded),
+            editor_rail: field(object, "editorRail", default.editor_rail),
         }
     }
 
@@ -325,6 +343,7 @@ impl Settings {
             images_directory,
             recordings_directory,
             onboarded,
+            editor_rail,
         } = patch;
         if let Some(shortcuts) = shortcuts {
             self.shortcuts = shortcuts;
@@ -343,6 +362,9 @@ impl Settings {
         }
         if let Some(onboarded) = onboarded {
             self.onboarded = onboarded;
+        }
+        if let Some(editor_rail) = editor_rail {
+            self.editor_rail = editor_rail;
         }
     }
 }
@@ -363,6 +385,7 @@ pub struct SettingsPatch {
     pub images_directory: Option<Option<String>>,
     pub recordings_directory: Option<Option<String>>,
     pub onboarded: Option<bool>,
+    pub editor_rail: Option<bool>,
 }
 
 /// Settings read from disk, with ⌥-only shortcuts already repaired.
@@ -490,7 +513,8 @@ mod tests {
             "afterCapture": "preview",
             "imagesDirectory": null,
             "recordingsDirectory": null,
-            "onboarded": false
+            "onboarded": false,
+            "editorRail": true
         });
         assert_eq!(serde_json::to_value(Settings::default()).unwrap(), expected);
         // `decodeSettings({})` is how TypeScript builds its defaults.
@@ -533,7 +557,14 @@ mod tests {
         assert_eq!(settings.recordings_directory, None);
         assert!(settings.onboarded);
 
-        let original: Value = serde_json::from_str(REAL_SETTINGS).unwrap();
+        assert!(
+            settings.editor_rail,
+            "a file without the field shows the rail"
+        );
+
+        // Electron's fields keep their values and order; the rail flag follows them.
+        let mut original: Value = serde_json::from_str(REAL_SETTINGS).unwrap();
+        original["editorRail"] = json!(true);
         assert_eq!(
             serde_json::from_str::<Value>(&settings.to_json()).unwrap(),
             original
@@ -560,7 +591,8 @@ mod tests {
   "afterCapture": "preview",
   "imagesDirectory": null,
   "recordingsDirectory": null,
-  "onboarded": true
+  "onboarded": true,
+  "editorRail": true
 }"##
         );
     }
@@ -616,6 +648,7 @@ mod tests {
                 "imagesDirectory": 5,
                 "recordingsDirectory": "/tmp/rec",
                 "onboarded": "yes",
+                "editorRail": "no",
                 "unknown": true
             }"##,
         )
@@ -637,7 +670,10 @@ mod tests {
         assert_eq!(settings.images_directory, None);
         assert_eq!(settings.recordings_directory.as_deref(), Some("/tmp/rec"));
         assert!(!settings.onboarded);
+        assert!(settings.editor_rail);
         assert!(!settings.to_json().contains("unknown"));
+        let hidden = Settings::from_json(r#"{"editorRail":false}"#).unwrap();
+        assert!(!hidden.editor_rail);
     }
 
     #[test]
