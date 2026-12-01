@@ -122,8 +122,18 @@ pub fn save_shortcuts(shortcuts: Shortcuts, cx: &mut App) -> Vec<ShortcutAction>
     }
 }
 
+/// Presets have no window-capture key, so one the user recorded is kept.
+fn preset_shortcuts(preset: ShortcutPreset, current: &Shortcuts) -> Shortcuts {
+    Shortcuts {
+        capture_window: current.capture_window.clone(),
+        ..preset.shortcuts()
+    }
+}
+
 fn save_preset(preset: ShortcutPreset, cx: &mut App) -> PresetOutcome {
-    let failed = save_shortcuts(preset.shortcuts(), cx);
+    let current = &SettingsModel::global(cx).read(cx).settings().shortcuts;
+    let shortcuts = preset_shortcuts(preset, current);
+    let failed = save_shortcuts(shortcuts, cx);
     PresetOutcome {
         settings: SettingsModel::global(cx).read(cx).settings().clone(),
         failed,
@@ -193,4 +203,24 @@ impl SetupBackend for FakeSetup {
     }
 
     fn open_login_items(&self, _: &mut App) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_keep_a_recorded_window_shortcut() {
+        let mut current = ShortcutPreset::Alongside.shortcuts();
+        current.set(ShortcutAction::CaptureWindow, "Control+Shift+W");
+        current.set(ShortcutAction::CaptureArea, "F6");
+        let shortcuts = preset_shortcuts(ShortcutPreset::System, &current);
+        assert_eq!(
+            shortcuts,
+            Shortcuts {
+                capture_window: "Control+Shift+W".into(),
+                ..ShortcutPreset::System.shortcuts()
+            }
+        );
+    }
 }

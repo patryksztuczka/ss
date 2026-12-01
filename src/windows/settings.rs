@@ -24,9 +24,11 @@ use crate::settings::{
 use crate::setup::{self, Setup};
 use crate::system::{ScreenAccess, SetupState};
 
-const SHORTCUTS: [(ShortcutAction, &str); 5] = [
+const SHORTCUTS: [(ShortcutAction, &str); 7] = [
+    (ShortcutAction::CaptureHud, "Capture HUD"),
     (ShortcutAction::CaptureArea, "Capture area or window"),
     (ShortcutAction::CaptureScreen, "Capture screen"),
+    (ShortcutAction::CaptureWindow, "Capture window"),
     (ShortcutAction::RecordArea, "Record area · stop"),
     (ShortcutAction::RecordScreen, "Record screen · stop"),
     (ShortcutAction::OpenLast, "Edit last capture"),
@@ -39,6 +41,7 @@ const AFTER_CAPTURE: [(AfterCapture, &str); 3] = [
 ];
 
 const SHORTCUT_BUTTON_MIN_WIDTH: f32 = 92.0;
+const UNSET_SHORTCUT: &str = "Not set";
 const RECORDER_HINT: &str =
     "Click a shortcut and press a new combination. ⌫ clears it, Esc cancels.";
 const OPTION_ONLY_HINT: &str = "Include ⌘ or ⌃ — macOS ignores shortcuts that only use ⌥ / ⇧.";
@@ -411,6 +414,8 @@ impl SettingsWindow {
             .map(|(index, &(action, label))| {
                 let recording = self.recording == Some(action);
                 let failed = self.failed.contains(&action);
+                let accelerator = shortcuts.get(action);
+                let unset = accelerator.is_empty();
                 let shortcut = div()
                     .id(("shortcut", index))
                     .debug_selector(move || format!("shortcut-{index}"))
@@ -434,14 +439,22 @@ impl SettingsWindow {
                             button
                                 .bg(alpha(0x000000, 0.045))
                                 .hover(|button| button.bg(alpha(0x000000, 0.07)))
-                                .text_color(rgb(if failed { RED_500 } else { INK }))
+                                .text_color(rgb(if failed {
+                                    RED_500
+                                } else if unset {
+                                    MUTED
+                                } else {
+                                    INK
+                                }))
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_recording(action, cx)))
                     .child(if recording {
                         "Press keys…".to_string()
+                    } else if unset {
+                        UNSET_SHORTCUT.to_string()
                     } else {
-                        format_accelerator(shortcuts.get(action))
+                        format_accelerator(accelerator)
                     });
                 compact_row(
                     label,
@@ -675,7 +688,7 @@ mod tests {
     #[gpui::test]
     fn escape_cancels_recording(cx: &mut TestAppContext) {
         let mut fixture = open(cx);
-        fixture.click("shortcut-0");
+        fixture.click("shortcut-1");
         assert_eq!(fixture.recording(), Some(ShortcutAction::CaptureArea));
         fixture.cx.simulate_keystrokes("escape");
         fixture.cx.run_until_parked();
@@ -686,7 +699,7 @@ mod tests {
     #[gpui::test]
     fn backspace_clears_the_shortcut(cx: &mut TestAppContext) {
         let mut fixture = open(cx);
-        fixture.click("shortcut-4");
+        fixture.click("shortcut-6");
         fixture.cx.simulate_keystrokes("backspace");
         fixture.cx.run_until_parked();
         assert_eq!(fixture.recording(), None);
@@ -696,7 +709,7 @@ mod tests {
     #[gpui::test]
     fn option_only_combos_are_rejected_and_keep_recording(cx: &mut TestAppContext) {
         let mut fixture = open(cx);
-        fixture.click("shortcut-0");
+        fixture.click("shortcut-1");
         fixture.cx.simulate_keystrokes("alt-shift-4");
         fixture.cx.run_until_parked();
         assert_eq!(fixture.recording(), Some(ShortcutAction::CaptureArea));
@@ -709,7 +722,7 @@ mod tests {
     fn usable_combos_are_saved_even_if_they_are_window_shortcuts(cx: &mut TestAppContext) {
         let mut fixture = open(cx);
         let window = fixture.cx.window_handle();
-        fixture.click("shortcut-1");
+        fixture.click("shortcut-2");
         // ⌘W would close the window if the recorder did not intercept it.
         fixture.cx.simulate_keystrokes("cmd-w");
         fixture.cx.run_until_parked();
@@ -717,12 +730,28 @@ mod tests {
         assert_eq!(fixture.recording(), None);
         assert_eq!(fixture.saved().shortcuts.capture_screen, "Command+W");
 
-        fixture.click("shortcut-0");
+        fixture.click("shortcut-1");
         fixture.cx.simulate_keystrokes("cmd-shift-k");
         fixture.cx.run_until_parked();
         assert_eq!(fixture.saved().shortcuts.capture_area, "Shift+Command+K");
         let hint = fixture.view.read_with(fixture.cx, |view, _| view.hint);
         assert_eq!(hint, None);
+    }
+
+    #[gpui::test]
+    fn hud_comes_first_and_window_follows_capture_screen(cx: &mut TestAppContext) {
+        let mut fixture = open(cx);
+        fixture.click("shortcut-0");
+        assert_eq!(fixture.recording(), Some(ShortcutAction::CaptureHud));
+        fixture.cx.simulate_keystrokes("cmd-shift-h");
+        fixture.cx.run_until_parked();
+        assert_eq!(fixture.saved().shortcuts.capture_hud, "Shift+Command+H");
+
+        fixture.click("shortcut-3");
+        assert_eq!(fixture.recording(), Some(ShortcutAction::CaptureWindow));
+        fixture.cx.simulate_keystrokes("ctrl-shift-w");
+        fixture.cx.run_until_parked();
+        assert_eq!(fixture.saved().shortcuts.capture_window, "Control+Shift+W");
     }
 
     #[gpui::test]

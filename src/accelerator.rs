@@ -517,6 +517,9 @@ mod tests {
             let shortcuts = preset.shortcuts();
             for action in ShortcutAction::ALL {
                 let accelerator = shortcuts.get(action);
+                if accelerator.is_empty() {
+                    continue;
+                }
                 assert!(parse(accelerator).is_ok(), "{accelerator}");
             }
         }
@@ -583,6 +586,9 @@ mod tests {
                 let shortcuts = preset.shortcuts();
                 for action in ShortcutAction::ALL {
                     let accelerator_text = shortcuts.get(action);
+                    if accelerator_text.is_empty() {
+                        continue;
+                    }
                     let parsed = parse(accelerator_text).unwrap();
                     let mut keystroke = Keystroke::parse(&parsed.key_equivalent).unwrap();
                     keystroke.modifiers.platform = parsed.modifiers.command;
