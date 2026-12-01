@@ -267,6 +267,81 @@ pub fn compose(
     Ok(())
 }
 
+pub fn collage(
+    paths: &crate::paths::Paths,
+    pngs: &[std::path::PathBuf],
+    layout: Option<&str>,
+    gap: Option<f64>,
+    out: &std::path::Path,
+) -> Result<()> {
+    use crate::compose::collage::{self, Collage, Preset};
+
+    let style = crate::settings::read(&paths.settings_file).settings.editor;
+    let started = std::time::Instant::now();
+    let sources = pngs
+        .iter()
+        .map(|png| crate::compose::Source::from_png(&fs::read(png)?))
+        .collect::<Result<Vec<_>>>()?;
+    let preset = match layout {
+        Some(id) => Preset::from_id(id).ok_or_else(|| {
+            let ids: Vec<_> = Preset::ALL.iter().map(|preset| preset.id()).collect();
+            eyre!("unknown layout {id:?}; use one of {}", ids.join(", "))
+        })?,
+        None => {
+            let aspects: Vec<f64> = sources
+                .iter()
+                .map(|source| f64::from(source.width()) / f64::from(source.height()))
+                .collect();
+            collage::default_layout(&aspects)
+                .ok_or_else(|| eyre!("a collage takes 2 to 4 images"))?
+        }
+    };
+    let mut collage = Collage::new(preset);
+    if let Some(gap) = gap {
+        collage.gap = gap;
+    }
+    let edges: Vec<[u8; 3]> = sources
+        .iter()
+        .map(crate::compose::detect_edge_color)
+        .collect();
+    let sources: Vec<_> = sources.iter().collect();
+    let layout = collage::layout(
+        &collage,
+        &style,
+        &sources
+            .iter()
+            .map(|source| (source.width(), source.height()))
+            .collect::<Vec<_>>(),
+    )?;
+    println!(
+        "{} layout, {}×{} px, gap {} px",
+        preset.id(),
+        layout.width,
+        layout.height,
+        layout.gap
+    );
+    for (index, cell) in layout.cells.iter().enumerate() {
+        let card = cell.card;
+        println!(
+            "  cell {index}: {}×{} at ({}, {}), edge colour {}",
+            card.width,
+            card.height,
+            card.x,
+            card.y,
+            crate::compose::hex_color(edges[index])
+        );
+    }
+    let export = collage::export_png(&sources, &collage, &style, &edges)?;
+    fs::write(out, &export)?;
+    println!(
+        "wrote {} ({} bytes) in {:.2} s",
+        out.display(),
+        export.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 pub fn record_screen(seconds: u64, out: &std::path::Path) -> Result<()> {
     use crate::capture_store::{Capture, CaptureKind};
     use crate::recorder::Recorder;

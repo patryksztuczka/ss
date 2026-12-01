@@ -66,7 +66,10 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   gradients, rounded card, Gaussian-approximated shadow, edge colour, PNG
   export). Sources are converted from their ICC profile to sRGB (qcms), as
   Chromium does. Pure; checked against PNGs rendered by the Electron app's
-  real `compose.ts` (`tests/fixtures/compose`, frozen).
+  real `compose.ts` (`tests/fixtures/compose`, frozen). `compose::collage`
+  lays out and renders 2–4 sources (one card each) from layout presets, with
+  pure geometry (cells, gaps, crops) for the editor's hit-testing; its goldens
+  in `tests/fixtures/collage` come from its own renderer.
 - `text_selection`: word-granular selection over the OCR glyphs.
 - `color_panel`: `NSColorPanel` for the Custom background.
 - `desktop_ui`: the light-palette tokens, easings and shared controls.
@@ -161,6 +164,7 @@ scripts/capture-preview.sh /tmp/ss-onboarding.png onboarding --step shortcuts --
 SS_PREVIEW_MIN_WIDTH=200 scripts/capture-preview.sh /tmp/ss-preview.png preview --hover
 cargo run -- debug ocr capture.png --compare capture.ocr.json
 cargo run -- debug compose capture.png --out /tmp/export.png
+cargo run -- debug collage a.png b.png c.png --layout 1+2 --out /tmp/collage.png
 cargo run -- debug record-screen --seconds 3 --out /tmp/test.mov   # delete afterwards
 cargo run -- debug poster /tmp/test.mov --out /tmp/poster.png
 scripts/capture-preview.sh /tmp/ss-editor.png editor --highlight

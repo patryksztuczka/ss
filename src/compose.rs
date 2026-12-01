@@ -16,6 +16,8 @@ use tiny_skia::{
 use crate::backgrounds;
 use crate::settings::{AspectRatio, EditorStyle};
 
+pub mod collage;
+
 /// An axis-aligned box in output pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Box {
@@ -503,7 +505,10 @@ pub fn render_preview(
     inset_color: [u8; 3],
     scale: f64,
 ) -> RgbaImage {
-    let pixmap = render(source, style, inset_color, scale.min(1.0));
+    unpremultiplied(render(source, style, inset_color, scale.min(1.0)))
+}
+
+fn unpremultiplied(pixmap: Pixmap) -> RgbaImage {
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut data = pixmap.take();
     for pixel in data.as_chunks_mut::<4>().0 {

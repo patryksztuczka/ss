@@ -172,6 +172,21 @@ enum DebugCommand {
         #[arg(long)]
         copy: bool,
     },
+    /// Lay 2–4 PNGs out as a collage with the editor style from settings (or
+    /// defaults) and write the export.
+    Collage {
+        #[arg(num_args = 2..=4, required = true)]
+        pngs: Vec<std::path::PathBuf>,
+        /// side, stacked, 1+2, 2+1, row, 2x2 or 1+3; chosen from the images'
+        /// shapes when omitted.
+        #[arg(long)]
+        layout: Option<String>,
+        /// 0–100, like padding.
+        #[arg(long)]
+        gap: Option<f64>,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
     /// Record the display under the pointer through the real recorder,
     /// stopping with SIGINT after `seconds`.
     RecordScreen {
@@ -294,6 +309,12 @@ fn main() -> Result<()> {
                 DebugCommand::Compose { png, out, copy } => {
                     debug::compose(&paths, &png, out.as_deref(), copy)
                 }
+                DebugCommand::Collage {
+                    pngs,
+                    layout,
+                    gap,
+                    out,
+                } => debug::collage(&paths, &pngs, layout.as_deref(), gap, &out),
                 DebugCommand::SetupState => {
                     debug::setup_state();
                     Ok(())
