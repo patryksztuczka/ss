@@ -33,6 +33,67 @@ pub fn capture_screen() -> Result<()> {
     Ok(())
 }
 
+/// Captures the focused window (or `window_id`) as the app does: the raw
+/// capture into the data folder's `captures/`, the framed export (editor
+/// style from settings) to `out` or a temp file and the clipboard.
+pub fn capture_window(
+    paths: &crate::paths::Paths,
+    window_id: Option<u32>,
+    delay: u64,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
+    use crate::window_list;
+
+    if delay > 0 {
+        println!("capturing the focused window in {delay} s…");
+        std::thread::sleep(std::time::Duration::from_secs(delay));
+    }
+    let window = match window_id {
+        Some(id) => window_list::windows_on_screen()
+            .into_iter()
+            .find(|window| window.id == id)
+            .ok_or_else(|| eyre!("no capturable window with id {id}"))?,
+        None => window_list::focused_window().ok_or_else(|| eyre!("no focused window"))?,
+    };
+    println!(
+        "{} {:?} (id {}) at {}",
+        window.app_name,
+        window.title,
+        window.id,
+        rect(window.bounds)
+    );
+    let store = crate::capture_store::CaptureStore::open(paths.captures.clone())?;
+    let capture = store.new_image();
+    screencapture::window(&capture.path, window.id)?;
+    let png = fs::read(&capture.path)?;
+    let started = std::time::Instant::now();
+    let source = crate::compose::Source::from_png(&png)?;
+    println!(
+        "{} ({}×{} px, own shape: {})",
+        capture.path.display(),
+        source.width(),
+        source.height(),
+        source.has_own_shape()
+    );
+    let style = crate::settings::read(&paths.settings_file).settings.editor;
+    let framed = crate::compose::frame_png(&png, &style)?;
+    let out = out.map_or_else(
+        || std::env::temp_dir().join(format!("ss-debug-{}-framed.png", capture.id)),
+        std::path::Path::to_path_buf,
+    );
+    fs::write(&out, &framed)?;
+    let (width, height) = png_size(&framed).unwrap_or_default();
+    println!(
+        "{} ({width}×{height} px, {} bytes) in {:.2} s",
+        out.display(),
+        framed.len(),
+        started.elapsed().as_secs_f64()
+    );
+    crate::clipboard::write_png(&framed)?;
+    println!("copied the framed PNG to the clipboard as public.png");
+    Ok(())
+}
+
 pub fn displays() -> Result<()> {
     let all = displays::all()?;
     let current = displays::under_cursor()?;

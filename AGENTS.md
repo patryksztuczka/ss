@@ -69,7 +69,9 @@ One binary crate at the repo root. Modules marked *planned* do not exist yet.
   real `compose.ts` (`tests/fixtures/compose`, frozen). `compose::collage`
   lays out and renders 2–4 sources (one card each) from layout presets, with
   pure geometry (cells, gaps, crops) for the editor's hit-testing; its goldens
-  in `tests/fixtures/collage` come from its own renderer.
+  in `tests/fixtures/collage` come from its own renderer. A source whose
+  corners are transparent ≥ 3 px in (a `screencapture -o` window) keeps its
+  own shape: it is not clipped to the Radius and casts its shadow from alpha.
 - `text_selection`: word-granular selection over the OCR glyphs.
 - `color_panel`: `NSColorPanel` for the Custom background.
 - `desktop_ui`: the light-palette tokens, easings and shared controls.
@@ -157,6 +159,7 @@ SS_APPLICATION_SUPPORT_DIR=$(mktemp -d) cargo run -- app
 cargo run -- debug displays
 cargo run -- debug windows --all
 cargo run -- debug capture-screen
+SS_APPLICATION_SUPPORT_DIR=$(mktemp -d) cargo run -- debug capture-window --delay 3 --out /tmp/window.png
 cargo run -- debug parse-accelerator "Shift+Command+4"
 cargo run -- debug setup-state
 scripts/capture-preview.sh /tmp/ss-settings.png settings --scroll bottom
@@ -168,6 +171,7 @@ cargo run -- debug collage a.png b.png c.png --layout 1+2 --out /tmp/collage.png
 cargo run -- debug record-screen --seconds 3 --out /tmp/test.mov   # delete afterwards
 cargo run -- debug poster /tmp/test.mov --out /tmp/poster.png
 scripts/capture-preview.sh /tmp/ss-editor.png editor --highlight
+scripts/capture-preview.sh /tmp/ss-editor.png editor --image window.png
 scripts/bundle.sh   # target/release/ss.app and the DMG
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
