@@ -108,12 +108,17 @@ pub(super) fn load(capture: &Capture) -> Thumb {
         }
     };
     match result {
-        Ok((image, duration)) => Thumb::Ready {
-            width: image.width(),
-            height: image.height(),
-            image: crate::thumbnail::render_image(image),
-            duration,
-        },
+        Ok((image, duration)) => {
+            // Very wide or tall captures are clamped, so crop them to the box.
+            let height = thumb_height(image.width(), image.height());
+            let image = crate::thumbnail::crop_to_aspect(&image, THUMB_WIDTH, height);
+            Thumb::Ready {
+                width: image.width(),
+                height: image.height(),
+                image: crate::thumbnail::render_image(image),
+                duration,
+            }
+        }
         Err(error) => {
             tracing::debug!(id = %capture.id, %error, "no rail thumbnail");
             Thumb::Failed
@@ -230,7 +235,7 @@ fn item(
             thumbnail.child(
                 img(ImageSource::Render(image))
                     .size_full()
-                    .object_fit(gpui::ObjectFit::Cover)
+                    .object_fit(gpui::ObjectFit::Fill)
                     .rounded(px(THUMB_RADIUS)),
             )
         })

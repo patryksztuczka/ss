@@ -1749,20 +1749,7 @@ impl EditorWindow {
                             .border_1()
                             .border_color(alpha(0x000000, 0.08))
                             .when(selected, |swatch| {
-                                swatch.shadow(vec![
-                                    gpui::BoxShadow {
-                                        color: rgb(PANEL).into(),
-                                        offset: point(px(0.0), px(0.0)),
-                                        blur_radius: px(0.0),
-                                        spread_radius: px(2.0),
-                                    },
-                                    gpui::BoxShadow {
-                                        color: rgb(ACCENT).into(),
-                                        offset: point(px(0.0), px(0.0)),
-                                        blur_radius: px(0.0),
-                                        spread_radius: px(4.0),
-                                    },
-                                ])
+                                swatch.shadow(thumbnail_ring(true, PANEL))
                             })
                             .child(
                                 img(ImageSource::Render(image))

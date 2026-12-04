@@ -409,20 +409,22 @@ pub(crate) fn card_shadows(selected: bool) -> Vec<BoxShadow> {
 
 /// A thumbnail's outline: a hairline, or when `selected` the 2 pt accent
 /// ring with a 2 pt gap of `gap` colour, like the selected background swatch.
+/// GPUI paints later overlapping shadows on top (CSS does the reverse), so
+/// the gap comes after the ring.
 pub(crate) fn thumbnail_ring(selected: bool, gap: u32) -> Vec<BoxShadow> {
     if selected {
         vec![
-            BoxShadow {
-                color: rgb(gap).into(),
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(0.0),
-                spread_radius: px(2.0),
-            },
             BoxShadow {
                 color: rgb(ACCENT).into(),
                 offset: point(px(0.0), px(0.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(4.0),
+            },
+            BoxShadow {
+                color: rgb(gap).into(),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(2.0),
             },
         ]
     } else {
