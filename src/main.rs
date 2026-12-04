@@ -3,6 +3,8 @@ mod accelerator;
 mod actions;
 #[cfg(target_os = "macos")]
 mod app;
+#[cfg(target_os = "macos")]
+mod app_icon;
 mod backgrounds;
 mod capture_store;
 #[cfg(target_os = "macos")]
@@ -107,7 +109,8 @@ enum Command {
         #[arg(long)]
         video: bool,
         /// Preview: show the hover controls. HUD: the hovered mode, e.g.
-        /// "window" or "record-area".
+        /// "window" or "record-area". Pick window: the outlined fixture
+        /// window, 1 (front) to 3.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         hover: Option<String>,
         /// Preview: the status chip text.
@@ -143,7 +146,8 @@ enum Command {
         /// Editor: this PNG instead of the OCR fixture, e.g. a window capture.
         #[arg(long)]
         image: Option<std::path::PathBuf>,
-        /// HUD: nothing focused, so Window is greyed out.
+        /// HUD: nothing focused, so Window is greyed out. Pick window: the
+        /// pointer is over no window.
         #[arg(long)]
         no_window: bool,
     },

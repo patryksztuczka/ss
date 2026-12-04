@@ -37,6 +37,8 @@ pub enum Target {
     TrayRecording,
     /// The capture HUD's ring, in a small window mid-display.
     Hud,
+    /// Pick window's overlay over fixture windows, in a window mid-display.
+    PickWindow,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -67,6 +69,7 @@ pub struct Options {
     /// Preview: a recording instead of a screenshot.
     pub video: bool,
     /// Preview: hover controls showing (any value). HUD: the hovered mode.
+    /// Pick window: the outlined fixture window, 1 (front) to 3.
     pub hover: Option<String>,
     /// Preview: the status chip text.
     pub chip: Option<String>,
@@ -90,7 +93,7 @@ pub struct Options {
     pub drag: Option<String>,
     /// Editor: this PNG instead of the OCR fixture.
     pub image: Option<std::path::PathBuf>,
-    /// HUD: nothing focused.
+    /// HUD: nothing focused. Pick window: nothing outlined.
     pub no_window: bool,
 }
 
@@ -129,6 +132,7 @@ pub fn run(target: Target, options: Options) -> Result<()> {
             Target::Region => open_region(&options, cx),
             Target::TrayRecording => open_tray_recording(cx),
             Target::Hud => open_hud(&options, cx),
+            Target::PickWindow => open_pick_window(&options, cx),
         };
         match result {
             Ok(()) => float_windows(),
@@ -253,6 +257,24 @@ fn open_hud(options: &Options, cx: &mut App) -> Result<()> {
         ),
     };
     hud::preview(hovered, options.no_window, cx)
+}
+
+fn open_pick_window(options: &Options, cx: &mut App) -> Result<()> {
+    let highlight = if options.no_window {
+        None
+    } else {
+        match options.hover.as_deref() {
+            None | Some("") => Some(1),
+            Some(index) => Some(
+                index
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|index| (1..=3).contains(index))
+                    .ok_or_else(|| eyre!("--hover wants a fixture window, 1 (front) to 3"))?,
+            ),
+        }
+    };
+    crate::windows::pick::preview(highlight, cx)
 }
 
 /// The tray as it looks 3 s into a recording; menu actions are ignored.
