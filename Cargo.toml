@@ -1,6 +1,6 @@
 [package]
 name = "ss"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Shortcut-driven screenshots and screen recordings for macOS"
 publish = false
