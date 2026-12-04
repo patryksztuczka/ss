@@ -183,6 +183,30 @@ fn mvhd_duration(moov: &[u8]) -> Option<std::time::Duration> {
     None
 }
 
+/// Centre-crops `image` to `width : height`. GPUI's `ObjectFit::Cover` paints
+/// past the element instead of clipping, so a thumbnail must already have its
+/// box's aspect.
+pub fn crop_to_aspect(image: &RgbaImage, width: f32, height: f32) -> RgbaImage {
+    let (source_width, source_height) = (image.width(), image.height());
+    let aspect = f64::from(width) / f64::from(height);
+    let (crop_width, crop_height) =
+        if f64::from(source_width) / f64::from(source_height.max(1)) > aspect {
+            let crop = (f64::from(source_height) * aspect).round() as u32;
+            (crop.clamp(1, source_width), source_height)
+        } else {
+            let crop = (f64::from(source_width) / aspect).round() as u32;
+            (source_width, crop.clamp(1, source_height))
+        };
+    image::imageops::crop_imm(
+        image,
+        (source_width - crop_width) / 2,
+        (source_height - crop_height) / 2,
+        crop_width,
+        crop_height,
+    )
+    .to_image()
+}
+
 /// The preview thumbnail when there is no poster: a neutral card.
 pub fn empty() -> RgbaImage {
     RgbaImage::from_pixel(2, 2, image::Rgba([0xef, 0xec, 0xe8, 255]))
@@ -217,6 +241,21 @@ mod tests {
         assert_eq!(scaled_height(823, 621, 496), 374);
         assert_eq!(scaled_height(4000, 10, 160), 1);
         assert_eq!(scaled_height(0, 100, 160), 16000);
+    }
+
+    #[test]
+    fn crops_the_centre_to_the_aspect() {
+        let mut image = RgbaImage::new(144, 10);
+        image.put_pixel(72, 5, image::Rgba([255, 0, 0, 255]));
+        let wide = crop_to_aspect(&image, 72.0, 24.0);
+        assert_eq!(wide.dimensions(), (30, 10));
+        assert_eq!(wide.get_pixel(15, 5).0, [255, 0, 0, 255]);
+
+        let tall = crop_to_aspect(&RgbaImage::new(144, 600), 72.0, 128.0);
+        assert_eq!(tall.dimensions(), (144, 256));
+
+        let fits = crop_to_aspect(&RgbaImage::new(144, 90), 72.0, 45.0);
+        assert_eq!(fits.dimensions(), (144, 90));
     }
 
     fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
