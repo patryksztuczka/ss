@@ -1,0 +1,1 @@
+identifier "dev.sztuczka.ss" and certificate leaf = H"53a061ac75fbdde106122ee29a35e5aeb923b37e"

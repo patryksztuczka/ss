@@ -25,6 +25,7 @@ use crate::screencapture::{self, CaptureError};
 use crate::settings::model::SettingsModel;
 use crate::settings::{AfterCapture, ShortcutAction};
 use crate::system::{self, ScreenAccess};
+use crate::updater::model::Updater;
 use crate::window_list::WindowInfo;
 use crate::windows::preview::{self, PreviewHost, PreviewPayload};
 
@@ -51,6 +52,12 @@ pub enum Action {
     OpenFolder(Folder),
     OpenOnboarding,
     OpenSettings,
+    /// Opens Settings, where the result shows, and checks now.
+    CheckForUpdates,
+    /// Swaps in the waiting update and relaunches.
+    RestartToUpdate,
+    /// Opens the DMG of an update this install cannot apply itself.
+    DownloadUpdate,
     Quit,
 }
 
@@ -174,13 +181,34 @@ pub fn perform(action: Action, cx: &mut App) {
         Action::CaptureWindow => capture_window(WindowTarget::Focused, cx),
         Action::OpenFolder(folder) => open_folder(folder, cx),
         Action::OpenOnboarding => crate::windows::onboarding::open_or_focus(cx),
-        Action::OpenSettings => {
-            let paths = cx.global::<Actions>().paths.clone();
-            if let Err(error) = crate::windows::settings::open_or_focus(&paths, cx) {
-                tracing::error!(%error, "could not open Settings");
+        Action::OpenSettings => open_settings(cx),
+        Action::CheckForUpdates => {
+            open_settings(cx);
+            if let Some(updater) = Updater::try_global(cx) {
+                updater.update(cx, |updater, cx| updater.check_now(cx));
+            }
+        }
+        Action::RestartToUpdate => Updater::restart_to_update(cx),
+        Action::DownloadUpdate => {
+            if let Some(url) = Updater::download_url(cx) {
+                open_url(&url);
             }
         }
         Action::Quit => crate::app::quit(cx),
+    }
+}
+
+fn open_settings(cx: &mut App) {
+    let paths = cx.global::<Actions>().paths.clone();
+    if let Err(error) = crate::windows::settings::open_or_focus(&paths, cx) {
+        tracing::error!(%error, "could not open Settings");
+    }
+}
+
+pub fn open_url(url: &str) {
+    match NSURL::URLWithString(&NSString::from_str(url)) {
+        Some(url) if NSWorkspace::sharedWorkspace().openURL(&url) => {}
+        _ => tracing::error!(%url, "could not open the link"),
     }
 }
 

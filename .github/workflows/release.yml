@@ -25,13 +25,39 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build ss.app and the DMG
-        run: scripts/bundle.sh
+      # Only this step holds the signing key; it lives in the job's temp dir.
+      - name: Build and sign ss.app, the DMG and the update ZIP
+        env:
+          SS_SIGNING_CERTIFICATE: ${{ secrets.SS_SIGNING_CERTIFICATE }}
+          SS_SIGNING_P12_PASSWORD: ${{ secrets.SS_SIGNING_CERTIFICATE_PASSWORD }}
+          SS_REQUIRE_SIGNING: "1"
+        run: |
+          if [ -z "$SS_SIGNING_CERTIFICATE" ]; then
+            echo "::error::the SS_SIGNING_CERTIFICATE secret is not set (docs/releasing.md)"
+            exit 1
+          fi
+          export SS_SIGNING_P12="$RUNNER_TEMP/ss-signing.p12"
+          printf '%s' "$SS_SIGNING_CERTIFICATE" | base64 --decode > "$SS_SIGNING_P12"
+          trap 'rm -f "$SS_SIGNING_P12"' EXIT
+          scripts/bundle.sh
 
+      - name: Write the update manifest
+        run: |
+          scripts/manifest.sh "$VERSION" \
+            "target/release/ss-$VERSION-arm64.zip" \
+            "target/release/ss-$VERSION-arm64.dmg" > target/release/stable.json
+          cat target/release/stable.json
+
+      # Installed copies poll releases/latest/download/stable.json, so the
+      # release goes live for them once GitHub marks it Latest.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "target/release/ss-$VERSION-arm64.dmg" \
+          gh release create "$GITHUB_REF_NAME" \
+            "target/release/ss-$VERSION-arm64.dmg" \
+            "target/release/ss-$VERSION-arm64.zip" \
+            target/release/stable.json \
             --title "ss $VERSION" \
-            --generate-notes
+            --generate-notes \
+            --latest

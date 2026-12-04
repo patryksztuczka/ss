@@ -23,6 +23,7 @@ use crate::settings::{
 };
 use crate::setup::{self, Setup};
 use crate::system::{ScreenAccess, SetupState};
+use crate::updater::model::{Offer, Status as UpdateStatus, Updater};
 
 const SHORTCUTS: [(ShortcutAction, &str); 7] = [
     (ShortcutAction::CaptureHud, "Capture HUD"),
@@ -156,7 +157,7 @@ impl SettingsWindow {
                 cx.stop_propagation();
             }
         });
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe(&settings, |_, _, cx| cx.notify()),
             // Permission and macOS shortcut state can change outside ss.
             cx.observe_window_activation(window, |this, window, cx| {
@@ -166,6 +167,9 @@ impl SettingsWindow {
             }),
             recorder,
         ];
+        if let Some(updater) = Updater::try_global(cx) {
+            subscriptions.push(cx.observe(&updater, |_, _, cx| cx.notify()));
+        }
         let mut this = Self {
             focus,
             settings,
@@ -528,6 +532,47 @@ impl SettingsWindow {
             folder_row("Recordings", recordings, Folder::Recordings, cx),
         ]))
     }
+
+    fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = Updater::try_global(cx).map_or(
+            UpdateStatus::Off(crate::updater::OFF_OUTSIDE_BUNDLE),
+            |updater| updater.read(cx).status().clone(),
+        );
+        let control = match status.offer() {
+            None => div().into_any_element(),
+            Some(offer) => {
+                let (label, variant) = match offer {
+                    Offer::Check => ("Check Now", ButtonVariant::Ghost),
+                    Offer::Restart => ("Restart to Update", ButtonVariant::Primary),
+                    Offer::Download => ("Download…", ButtonVariant::Ghost),
+                };
+                button("update", label, variant, None)
+                    .debug_selector(|| "update-button".into())
+                    .on_click(move |_, _, cx| match offer {
+                        Offer::Check => {
+                            if let Some(updater) = Updater::try_global(cx) {
+                                updater.update(cx, |updater, cx| updater.check_now(cx));
+                            }
+                        }
+                        Offer::Restart => Updater::restart_to_update(cx),
+                        Offer::Download => {
+                            if let Some(url) = Updater::download_url(cx) {
+                                crate::actions::open_url(&url);
+                            }
+                        }
+                    })
+                    .into_any_element()
+            }
+        };
+        section("Updates", None)
+            .debug_selector(|| "settings-updates".into())
+            .child(divided_card([settings_row(
+                concat!("ss ", env!("CARGO_PKG_VERSION")),
+                Some(row_description(status.description())),
+                control,
+            )
+            .into_any_element()]))
+    }
 }
 
 fn folder_row(
@@ -592,16 +637,7 @@ impl Render for SettingsWindow {
                 .child(self.render_shortcuts(cx))
                 .child(self.render_after_capture(cx))
                 .child(self.render_folders(cx))
-                .child(
-                    div()
-                        .debug_selector(|| "settings-footer".into())
-                        .w_full()
-                        .flex_none()
-                        .text_center()
-                        .text_size(px(TEXT_XS))
-                        .text_color(rgb(MUTED))
-                        .child(concat!("ss ", env!("CARGO_PKG_VERSION"))),
-                )
+                .child(self.render_updates(cx))
                 .with_animation(
                     "settings-rise-in",
                     Animation::new(RISE_IN).with_easing(ease_out_soft()),
@@ -755,9 +791,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_body_scrolls_to_the_version_footer(cx: &mut TestAppContext) {
+    fn the_body_scrolls_to_the_updates_section(cx: &mut TestAppContext) {
         let fixture = open(cx);
-        let footer = fixture.cx.debug_bounds("settings-footer").unwrap();
+        let footer = fixture.cx.debug_bounds("settings-updates").unwrap();
         assert!(
             footer.top() > px(760.0),
             "the M1 layout already overflows: {footer:?}"
@@ -766,11 +802,25 @@ mod tests {
             .view
             .update(fixture.cx, |view, cx| view.scroll_to_bottom(cx));
         fixture.cx.run_until_parked();
-        let footer = fixture.cx.debug_bounds("settings-footer").unwrap();
+        let footer = fixture.cx.debug_bounds("settings-updates").unwrap();
         assert!(
             footer.bottom() <= px(760.0),
             "footer still below the window: {footer:?}"
         );
+    }
+
+    #[gpui::test]
+    fn the_updates_row_offers_a_check(cx: &mut TestAppContext) {
+        let updater = cx.update(|cx| Updater::install_fixed(UpdateStatus::Idle, cx));
+        let mut fixture = open(cx);
+        fixture
+            .view
+            .update(fixture.cx, |view, cx| view.scroll_to_bottom(cx));
+        fixture.cx.run_until_parked();
+        // A fixed updater has no method yet, so Check Now changes nothing.
+        fixture.click("update-button");
+        let status = updater.read_with(fixture.cx, |updater, _| updater.status().clone());
+        assert_eq!(status, UpdateStatus::Idle);
     }
 
     #[test]

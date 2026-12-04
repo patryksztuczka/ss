@@ -19,6 +19,7 @@ use crate::settings::ShortcutAction;
 use crate::settings::model::SettingsModel;
 use crate::setup::{FakeSetup, Setup};
 use crate::system::ScreenAccess;
+use crate::updater::model::{Status as UpdateStatus, Updater};
 use crate::windows::onboarding::{self, Step};
 use crate::windows::preview::{self, PreviewHost, PreviewPayload};
 
@@ -63,6 +64,8 @@ pub struct Options {
     pub failed: bool,
     /// Settings: a shortcut row recording, with the ⌥-only hint.
     pub recording: bool,
+    /// Settings: this version waiting to install; otherwise up to date.
+    pub update: Option<String>,
     /// Preview: a recording instead of a screenshot.
     pub video: bool,
     /// Preview: hover controls showing (any value). HUD: the hovered mode.
@@ -160,6 +163,15 @@ fn open_settings(
     failed: Vec<ShortcutAction>,
     cx: &mut App,
 ) -> gpui::Result<()> {
+    let status = match &options.update {
+        Some(version) => UpdateStatus::Ready {
+            version: version.clone(),
+        },
+        None => UpdateStatus::UpToDate {
+            checked: "14:05".into(),
+        },
+    };
+    Updater::install_fixed(status, cx);
     let handle = crate::windows::settings::open_at(paths, false, cx)?;
     let bottom = matches!(options.scroll, Scroll::Bottom);
     let recording = options.recording;
