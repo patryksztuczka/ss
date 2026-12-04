@@ -98,6 +98,9 @@ pub(crate) const GLASS_DIVIDER_ALPHA: f32 = 0.1;
 pub(crate) const DISABLED_ALPHA: f32 = 0.35;
 /// The soft halo around an accent outline.
 pub(crate) const ACCENT_GLOW_ALPHA: f32 = 0.22;
+/// Pick window's dim over everything but the highlighted window.
+pub(crate) const SCRIM: u32 = 0x0a0a1e;
+pub(crate) const SCRIM_ALPHA: f32 = 0.28;
 
 pub(crate) fn alpha(hex: u32, alpha: f32) -> Rgba {
     Rgba {
