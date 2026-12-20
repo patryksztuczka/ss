@@ -18,8 +18,6 @@ mod debug;
 mod desktop_ui;
 mod displays;
 #[cfg(target_os = "macos")]
-mod drag;
-#[cfg(target_os = "macos")]
 mod hotkeys;
 mod instance;
 mod js_sort;
@@ -39,6 +37,8 @@ mod screencapture;
 mod settings;
 #[cfg(target_os = "macos")]
 mod setup;
+#[cfg(target_os = "macos")]
+mod shell;
 #[cfg(target_os = "macos")]
 mod system;
 mod text_selection;
@@ -150,6 +150,10 @@ enum Command {
         /// pointer is over no window.
         #[arg(long)]
         no_window: bool,
+        /// After `--`: Rune's headless flags, run on the preview window,
+        /// e.g. `-- --snap out.png` or `-- --tree out.json`.
+        #[arg(last = true)]
+        rune: Vec<String>,
     },
     /// Helpers ss runs itself.
     #[command(subcommand, hide = true)]
@@ -299,6 +303,7 @@ fn main() -> Result<()> {
             drag,
             image,
             no_window,
+            rune,
         } => {
             if !DEBUG_COMMANDS_ENABLED {
                 return Err(eyre!("previews are only available in debug builds"));
@@ -328,6 +333,7 @@ fn main() -> Result<()> {
                     image,
                     no_window,
                 },
+                rune,
             )
         }
         Command::Debug(command) => {

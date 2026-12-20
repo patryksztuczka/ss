@@ -7,8 +7,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use futures::channel::oneshot;
-
 use crate::capture_store::Capture;
 use crate::screencapture::{RecordingProcess, StopTimeouts};
 
@@ -72,12 +70,14 @@ impl Recorder {
     }
 
     /// Starts recording into `capture.path` with the process `spawn` makes.
-    /// The receiver resolves once the process has exited.
+    /// `on_finished` runs once, on the finaliser thread, when the process
+    /// has exited.
     pub fn start(
         &self,
         capture: Capture,
         spawn: impl FnOnce(&Path) -> io::Result<RecordingProcess>,
-    ) -> Result<oneshot::Receiver<Finished>, RecorderError> {
+        on_finished: impl FnOnce(Finished) + Send + 'static,
+    ) -> Result<(), RecorderError> {
         let mut active = lock(&self.active);
         if active.is_some() {
             return Err(RecorderError::AlreadyRecording);
@@ -91,7 +91,6 @@ impl Recorder {
         drop(active);
         tracing::info!(path = %capture.path.display(), "recording started");
 
-        let (sender, receiver) = oneshot::channel();
         let slot = self.active.clone();
         std::thread::Builder::new()
             .name("recording-finaliser".into())
@@ -102,14 +101,14 @@ impl Recorder {
                 if !produced_file {
                     tracing::warn!("Recording produced no file");
                 }
-                let _ = sender.send(Finished {
+                on_finished(Finished {
                     capture,
                     produced_file,
                     exit_code,
                 });
             })
             .map_err(RecorderError::Spawn)?;
-        Ok(receiver)
+        Ok(())
     }
 
     /// Stops the current recording; a no-op when idle. Blocks for at most
@@ -134,9 +133,8 @@ fn lock(active: &Mutex<Option<Active>>) -> MutexGuard<'_, Option<Active>> {
 mod tests {
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
-
-    use futures::executor::block_on;
 
     use super::*;
     use crate::capture_store::CaptureKind;
@@ -170,6 +168,23 @@ mod tests {
         }
     }
 
+    /// Starts a recording; the receiver gets how it ended.
+    fn start(
+        recorder: &Recorder,
+        directory: &Path,
+        script: &'static str,
+    ) -> Result<mpsc::Receiver<Finished>, RecorderError> {
+        let (sender, receiver) = mpsc::channel();
+        recorder.start(capture(directory), fake(script), move |finished| {
+            let _ = sender.send(finished);
+        })?;
+        Ok(receiver)
+    }
+
+    fn wait(finished: mpsc::Receiver<Finished>) -> Finished {
+        finished.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
     fn wait_started() {
         // Let the shell install its trap before signalling it.
         std::thread::sleep(Duration::from_millis(150));
@@ -179,13 +194,11 @@ mod tests {
     fn stopping_finalises_and_registers_the_file() {
         let directory = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(short());
-        let finished = recorder
-            .start(capture(directory.path()), fake(FINALISES_ON_INT))
-            .unwrap();
+        let finished = start(&recorder, directory.path(), FINALISES_ON_INT).unwrap();
         assert!(matches!(recorder.state(), RecorderState::Recording { .. }));
         wait_started();
         recorder.stop();
-        let finished = block_on(finished).unwrap();
+        let finished = wait(finished);
         assert!(finished.produced_file);
         assert_eq!(finished.exit_code, 0);
         assert_eq!(
@@ -199,12 +212,10 @@ mod tests {
     fn a_recording_without_a_file_still_returns_to_idle() {
         let directory = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(short());
-        let finished = recorder
-            .start(capture(directory.path()), fake(NO_FILE_ON_INT))
-            .unwrap();
+        let finished = start(&recorder, directory.path(), NO_FILE_ON_INT).unwrap();
         wait_started();
         recorder.stop();
-        let finished = block_on(finished).unwrap();
+        let finished = wait(finished);
         assert!(!finished.produced_file);
         assert_eq!(recorder.state(), RecorderState::Idle);
     }
@@ -213,22 +224,18 @@ mod tests {
     fn only_one_recording_at_a_time() {
         let directory = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(short());
-        let finished = recorder
-            .start(capture(directory.path()), fake(FINALISES_ON_INT))
-            .unwrap();
-        let second = recorder.start(capture(directory.path()), fake(FINALISES_ON_INT));
+        let finished = start(&recorder, directory.path(), FINALISES_ON_INT).unwrap();
+        let second = start(&recorder, directory.path(), FINALISES_ON_INT);
         assert!(matches!(second, Err(RecorderError::AlreadyRecording)));
         assert_eq!(second.unwrap_err().to_string(), "Already recording");
         wait_started();
         recorder.stop();
-        block_on(finished).unwrap();
+        wait(finished);
         // Idle again: a new recording may start.
-        let again = recorder
-            .start(capture(directory.path()), fake(FINALISES_ON_INT))
-            .unwrap();
+        let again = start(&recorder, directory.path(), FINALISES_ON_INT).unwrap();
         wait_started();
         recorder.stop();
-        block_on(again).unwrap();
+        wait(again);
     }
 
     #[test]
@@ -244,9 +251,7 @@ mod tests {
     fn ignoring_sigint_escalates_to_sigterm() {
         let directory = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(short());
-        let finished = recorder
-            .start(capture(directory.path()), fake(IGNORES_INT))
-            .unwrap();
+        let finished = start(&recorder, directory.path(), IGNORES_INT).unwrap();
         wait_started();
         let started = Instant::now();
         recorder.stop();
@@ -259,7 +264,7 @@ mod tests {
             elapsed < Duration::from_millis(1500),
             "SIGTERM took {elapsed:?}"
         );
-        let finished = block_on(finished).unwrap();
+        let finished = wait(finished);
         assert_eq!(finished.exit_code, -1, "terminated by a signal");
         assert_eq!(recorder.state(), RecorderState::Idle);
     }
@@ -268,13 +273,8 @@ mod tests {
     fn a_process_that_ends_on_its_own_is_finalised() {
         let directory = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(short());
-        let finished = recorder
-            .start(
-                capture(directory.path()),
-                fake(r#"echo movie > "$1"; exit 0"#),
-            )
-            .unwrap();
-        let finished = block_on(finished).unwrap();
+        let finished = start(&recorder, directory.path(), r#"echo movie > "$1"; exit 0"#).unwrap();
+        let finished = wait(finished);
         assert!(finished.produced_file);
         assert_eq!(recorder.state(), RecorderState::Idle);
     }
@@ -282,9 +282,11 @@ mod tests {
     #[test]
     fn spawn_failures_leave_the_recorder_idle() {
         let recorder = Recorder::new(short());
-        let result = recorder.start(capture(&PathBuf::from("/tmp")), |_| {
-            RecordingProcess::spawn(Command::new("/nonexistent/screencapture"))
-        });
+        let result = recorder.start(
+            capture(&PathBuf::from("/tmp")),
+            |_| RecordingProcess::spawn(Command::new("/nonexistent/screencapture")),
+            |_| panic!("nothing started"),
+        );
         assert!(matches!(result, Err(RecorderError::Spawn(_))));
         assert_eq!(recorder.state(), RecorderState::Idle);
     }

@@ -165,7 +165,6 @@ impl Hotkeys {
 
     /// Releases every hotkey while Settings records a new one; resuming
     /// registers the last applied shortcuts again.
-    #[allow(dead_code, reason = "called by the Settings shortcut recorder (M4)")]
     pub fn pause(&mut self, paused: bool) {
         if paused {
             self.unregister_all();
@@ -179,7 +178,6 @@ impl Hotkeys {
         &self.shortcuts
     }
 
-    #[allow(dead_code, reason = "shown as \"in use elsewhere\" by Settings (M4)")]
     pub fn failed(&self) -> &[ShortcutAction] {
         &self.failed
     }

@@ -1,4 +1,4 @@
-//! Collage mode's rules, apart from GPUI: which captures a window shows and
+//! Collage mode's rules, apart from the UI: which captures a window shows and
 //! in what order, the layout picker, and what a drag on the stage does. The
 //! geometry is `compose::collage`'s; this only decides what a pointer means.
 

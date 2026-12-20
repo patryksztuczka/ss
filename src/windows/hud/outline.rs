@@ -1,12 +1,18 @@
 //! The accent outline around the window the HUD's Window mode will capture.
-//! A click-through borderless window of its own, so it can sit on whichever
-//! display the target window is on, just below the HUD.
+//! A click-through borderless AppKit window of its own, so it can sit on
+//! whichever display the target window is on, one level below the HUD's
+//! panel and above everything else.
+//!
+//! It stays AppKit rather than a second Rune overlay: an `NSWindow` with two
+//! boxes shows and moves at once, where a window-sized overlay that gives
+//! its GPU surface back while hidden (as display-sized panels must on macOS
+//! 27, see `overlay::full_display`) is made again for every hover.
 
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSBackingStoreType, NSBox, NSBoxType, NSColor, NSScreenSaverWindowLevel, NSTitlePosition,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
@@ -27,6 +33,18 @@ pub fn outline_rect(window: Rect) -> Rect {
         window.y - GAP,
         window.width + 2.0 * GAP,
         window.height + 2.0 * GAP,
+    )
+}
+
+/// The window the outline is drawn in: [`outline_rect`] and the glow around
+/// it.
+fn frame_rect(window: Rect) -> Rect {
+    let line = outline_rect(window);
+    Rect::new(
+        line.x - GLOW_WIDTH,
+        line.y - GLOW_WIDTH,
+        line.width + 2.0 * GLOW_WIDTH,
+        line.height + 2.0 * GLOW_WIDTH,
     )
 }
 
@@ -57,7 +75,9 @@ impl Outline {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(false);
         window.setIgnoresMouseEvents(true);
-        window.setLevel(NSScreenSaverWindowLevel);
+        // The HUD's panel is at `NSScreenSaverWindowLevel`
+        // (`overlay::full_display`).
+        window.setLevel(NSScreenSaverWindowLevel - 1);
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -94,9 +114,8 @@ impl Outline {
         }
     }
 
-    /// Outlines `target` (a window's bounds in top-left global points), just
-    /// below the window numbered `below`.
-    pub fn show(&mut self, target: Rect, below: isize) {
+    /// Outlines `target`, a window's bounds in top-left global points.
+    pub fn show(&mut self, target: Rect) {
         if self.shown == Some(target) {
             return;
         }
@@ -104,12 +123,7 @@ impl Outline {
             return;
         };
         let line = outline_rect(target);
-        let outer = Rect::new(
-            line.x - GLOW_WIDTH,
-            line.y - GLOW_WIDTH,
-            line.width + 2.0 * GLOW_WIDTH,
-            line.height + 2.0 * GLOW_WIDTH,
-        );
+        let outer = frame_rect(target);
         let frame = displays::flip(outer, primary_height);
         self.window.setFrame_display(
             NSRect::new(
@@ -126,8 +140,8 @@ impl Outline {
             NSPoint::new(GLOW_WIDTH, GLOW_WIDTH),
             NSSize::new(line.width, line.height),
         ));
-        self.window
-            .orderWindow_relativeTo(NSWindowOrderingMode::Below, below);
+        // ss is not the active app while the HUD is up.
+        self.window.orderFrontRegardless();
         self.shown = Some(target);
     }
 
@@ -151,9 +165,9 @@ mod tests {
 
     #[test]
     fn the_outline_sits_just_outside_the_window() {
-        assert_eq!(
-            outline_rect(Rect::new(150.0, 84.0, 900.0, 600.0)),
-            Rect::new(146.0, 80.0, 908.0, 608.0)
-        );
+        let window = Rect::new(150.0, 84.0, 900.0, 600.0);
+        assert_eq!(outline_rect(window), Rect::new(146.0, 80.0, 908.0, 608.0));
+        // Its window also holds the 5 pt glow around the line.
+        assert_eq!(frame_rect(window), Rect::new(141.0, 75.0, 918.0, 618.0));
     }
 }

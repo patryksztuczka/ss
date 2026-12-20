@@ -1,11 +1,10 @@
 //! The menu bar item (port of `Tray.ts`, structured like HEX `status_item`).
-//! Menu actions go through a channel that GPUI drains on the foreground.
+//! Menu choices are only sent as actions; the UI thread performs them.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use color_eyre::eyre::{Result, eyre};
-use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
@@ -16,7 +15,7 @@ use objc2_app_kit::{
 use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString};
 
 use crate::accelerator;
-use crate::actions::{Action, Folder};
+use crate::actions::{Action, ActionSender, Folder};
 use crate::settings::{ShortcutAction, Shortcuts};
 use crate::updater::model::MenuOffer;
 
@@ -25,7 +24,7 @@ const ICON_2X: &[u8] = include_bytes!("../resources/trayTemplate@2x.png");
 const ICON_POINTS: f64 = 18.0;
 const VARIABLE_LENGTH: f64 = -1.0;
 
-/// Set by the recorder (M7): a left click then stops instead of opening the menu.
+/// Set by the recorder: a left click then stops instead of opening the menu.
 static RECORDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +118,7 @@ pub fn menu_entries(shortcuts: &Shortcuts, offer: Option<MenuOffer>) -> Vec<Menu
 
 #[derive(Debug)]
 struct TargetIvars {
-    actions: UnboundedSender<Action>,
+    actions: ActionSender,
 }
 
 define_class!(
@@ -152,13 +151,13 @@ define_class!(
 );
 
 impl StatusItemTarget {
-    fn new(actions: UnboundedSender<Action>, mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(actions: ActionSender, mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TargetIvars { actions });
         unsafe { msg_send![super(this), init] }
     }
 
     fn send(&self, action: Action) {
-        let _ = self.ivars().actions.unbounded_send(action);
+        self.ivars().actions.send(action);
     }
 }
 
@@ -175,7 +174,7 @@ thread_local! {
 }
 
 /// Adds the status item. Menu choices are sent to `actions`.
-pub fn install(actions: UnboundedSender<Action>, shortcuts: &Shortcuts) -> Result<()> {
+pub fn install(actions: ActionSender, shortcuts: &Shortcuts) -> Result<()> {
     let mtm = MainThreadMarker::new().ok_or_else(|| eyre!("the tray needs the main thread"))?;
     let target = StatusItemTarget::new(actions, mtm);
     let menu = build_menu(shortcuts, None, &target, mtm);

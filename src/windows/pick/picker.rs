@@ -76,7 +76,7 @@ pub fn cycle(len: usize, current: Option<usize>, forward: bool) -> Option<usize>
     })
 }
 
-/// What a key does. GPUI key names.
+/// What a key does. Keys are named `tab`, `enter` and `escape`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyCommand {
     Next,

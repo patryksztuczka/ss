@@ -831,7 +831,7 @@ pub fn export_png(
         .map_err(|error| eyre!("cannot encode PNG: {error}"))
 }
 
-/// The on-screen raster, unpremultiplied for GPUI.
+/// The on-screen raster, unpremultiplied (what the UI draws).
 pub fn render_preview(
     sources: &[&Source],
     collage: &Collage,

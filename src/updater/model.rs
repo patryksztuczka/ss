@@ -1,13 +1,15 @@
-//! The GPUI side of the updater: one shared entity that the tray and the
-//! Settings window observe. It owns the polling task and the staged update;
-//! every check runs on the background executor through [`super::check`].
+//! The updater's state in `Root`, which the tray and the Settings window
+//! show. Every check runs off the UI thread through [`super::check`]; the
+//! functions here start them and take their results.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use gpui::{App, AppContext, AsyncApp, Context, Entity, Global, Task, WeakEntity};
+use rune::Tx;
 
 use super::install::{self, Staged};
 use super::{CHECK_INTERVAL, Method, Outcome, RELEASES_URL, STARTUP_DELAY};
+use crate::app::Root;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
@@ -90,201 +92,174 @@ pub struct Updater {
     staged: Option<Staged>,
     checking: bool,
     updates_dir: PathBuf,
-    _poll: Option<Task<()>>,
 }
 
-struct GlobalUpdater(Entity<Updater>);
-
-impl Global for GlobalUpdater {}
-
 impl Updater {
-    /// Installs the global entity and starts polling: works out the install
-    /// method, sweeps what an earlier update left beside `ss.app`, then
-    /// checks after [`STARTUP_DELAY`] and every [`CHECK_INTERVAL`].
-    pub fn init(updates_dir: PathBuf, cx: &mut App) -> Entity<Self> {
-        let entity = cx.new(|cx| {
-            let poll = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let method = cx
-                    .background_spawn(async {
-                        let method = super::method();
-                        if let Some(bundle) = method.bundle() {
-                            install::remove_beside(bundle, None);
-                        }
-                        method
-                    })
-                    .await;
-                tracing::info!(?method, "updater");
-                let on = !matches!(method, Method::Off(_));
-                let applied = this.update(cx, |this, cx| {
-                    if let Method::Off(reason) = method {
-                        this.status = Status::Off(reason);
-                    }
-                    this.method = Some(method);
-                    cx.notify();
-                });
-                if applied.is_err() || !on {
-                    return;
-                }
-                cx.background_executor().timer(STARTUP_DELAY).await;
-                loop {
-                    if this.update(cx, |this, cx| this.check_now(cx)).is_err() {
-                        return;
-                    }
-                    cx.background_executor().timer(CHECK_INTERVAL).await;
-                }
-            });
-            Self::new(Status::Idle, updates_dir, Some(poll))
-        });
-        cx.set_global(GlobalUpdater(entity.clone()));
-        entity
-    }
-
-    /// For previews and tests: a fixed status, no polling or checks.
-    pub fn install_fixed(status: Status, cx: &mut App) -> Entity<Self> {
-        let entity = cx.new(|_| Self::new(status, PathBuf::new(), None));
-        cx.set_global(GlobalUpdater(entity.clone()));
-        entity
-    }
-
-    fn new(status: Status, updates_dir: PathBuf, poll: Option<Task<()>>) -> Self {
+    /// Idle until [`start`].
+    pub fn new(updates_dir: PathBuf) -> Self {
         Self {
-            status,
+            status: Status::Idle,
             method: None,
             staged: None,
             checking: false,
             updates_dir,
-            _poll: poll,
         }
     }
 
-    pub fn try_global(cx: &App) -> Option<Entity<Self>> {
-        cx.try_global::<GlobalUpdater>()
-            .map(|global| global.0.clone())
+    /// For previews and tests: a fixed status, no polling or checks.
+    pub fn fixed(status: Status) -> Self {
+        Self {
+            status,
+            ..Self::new(PathBuf::new())
+        }
     }
 
     pub fn status(&self) -> &Status {
         &self.status
     }
 
-    /// Starts a check unless one is running or this build never checks.
-    pub fn check_now(&mut self, cx: &mut Context<Self>) {
-        let Some(method) = self.method.clone() else {
-            return;
-        };
-        if self.checking || matches!(method, Method::Off(_)) {
-            return;
-        }
-        self.checking = true;
-        // An offer stays visible while a later check runs.
-        if self.status.menu_offer().is_none() {
-            self.status = Status::Checking;
-        }
-        cx.notify();
-        let updates_dir = self.updates_dir.clone();
-        let staged = self.staged.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result = cx
-                .background_spawn(
-                    async move { super::check(&method, &updates_dir, staged.as_ref()) },
-                )
-                .await;
-            let _ = this.update(cx, |this, cx| this.finish_check(result, cx));
-        })
-        .detach();
-    }
-
-    fn finish_check(&mut self, result: color_eyre::Result<Outcome>, cx: &mut Context<Self>) {
-        self.checking = false;
-        match result {
-            Ok(Outcome::UpToDate) => {
-                // The channel went back to the running version.
-                if let Some(staged) = self.staged.take() {
-                    cx.background_spawn(async move { install::discard(&staged) })
-                        .detach();
-                }
-                self.status = Status::UpToDate {
-                    checked: jiff::Zoned::now().strftime("%H:%M").to_string(),
-                };
-            }
-            Ok(Outcome::Ready(staged)) => {
-                if self.staged.as_ref() != Some(&staged) {
-                    // A newer release replaces the one that was waiting.
-                    let keep = staged.update.parent().map(PathBuf::from);
-                    let installed = staged.installed.clone();
-                    cx.background_spawn(async move {
-                        install::remove_beside(&installed, keep.as_deref())
-                    })
-                    .detach();
-                }
-                self.status = Status::Ready {
-                    version: staged.version.clone(),
-                };
-                self.staged = Some(staged);
-            }
-            Ok(Outcome::Download { version, url }) => {
-                self.status = Status::Download { version, url };
-            }
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "update check failed");
-                if self.status.menu_offer().is_none() {
-                    self.status = Status::Failed {
-                        error: short_error(&format!("{error:#}")),
-                    };
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    /// Swaps in the waiting update and quits; a helper opens the new
-    /// `ss.app` once this process has exited. If macOS refuses the swap, the
-    /// release page is offered instead.
-    pub fn restart_to_update(cx: &mut App) {
-        let Some(entity) = Self::try_global(cx) else {
-            return;
-        };
-        let Some(staged) = entity.update(cx, |this, _| this.staged.take()) else {
-            return;
-        };
-        match install::restart_into(&staged) {
-            Ok(()) => {
-                tracing::info!(version = %staged.version, "restarting into the update");
-                crate::app::quit(cx);
-            }
-            Err(error) => {
-                tracing::error!(error = %format!("{error:#}"), "could not install the update");
-                install::discard(&staged);
-                entity.update(cx, |this, cx| {
-                    this.status = Status::Download {
-                        version: staged.version,
-                        url: RELEASES_URL.to_owned(),
-                    };
-                    cx.notify();
-                });
-            }
-        }
-    }
-
-    /// Opens the DMG (or release page) of a [`Status::Download`].
-    pub fn download_url(cx: &App) -> Option<String> {
-        match Self::try_global(cx)?.read(cx).status() {
+    /// The DMG (or release page) of a [`Status::Download`].
+    pub fn download_url(&self) -> Option<String> {
+        match &self.status {
             Status::Download { url, .. } => Some(url.clone()),
             _ => None,
         }
     }
 
     /// Quitting with an update waiting installs it for the next launch.
-    pub fn install_on_quit(cx: &mut App) {
-        let Some(entity) = Self::try_global(cx) else {
-            return;
-        };
-        if let Some(staged) = entity.update(cx, |this, _| this.staged.take()) {
+    pub fn install_on_quit(&mut self) {
+        if let Some(staged) = self.staged.take() {
             match install::swap(&staged) {
                 Ok(()) => tracing::info!(version = %staged.version, "installed the update at quit"),
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "could not install the update at quit");
                 }
             }
+        }
+    }
+
+    fn set_status(&mut self, status: Status) {
+        self.status = status;
+        crate::tray::set_update_offer(self.status.menu_offer());
+    }
+}
+
+/// Starts polling: works out the install method, sweeps what an earlier
+/// update left beside `ss.app`, then checks after [`STARTUP_DELAY`] and every
+/// [`CHECK_INTERVAL`].
+pub fn start(root: &Root) {
+    root.spawn(
+        "updater-method",
+        || {
+            let method = super::method();
+            if let Some(bundle) = method.bundle() {
+                install::remove_beside(bundle, None);
+            }
+            method
+        },
+        |root, method, _| {
+            tracing::info!(?method, "updater");
+            let on = !matches!(method, Method::Off(_));
+            if let Method::Off(reason) = method {
+                root.updater.set_status(Status::Off(reason));
+            }
+            root.updater.method = Some(method);
+            if on {
+                check_after(root, STARTUP_DELAY);
+            }
+        },
+    );
+}
+
+fn check_after(root: &Root, delay: Duration) {
+    root.after("updater-poll", delay, |root, _| {
+        check_now(root);
+        check_after(root, CHECK_INTERVAL);
+    });
+}
+
+/// Starts a check unless one is running or this build never checks.
+pub fn check_now(root: &mut Root) {
+    let updater = &mut root.updater;
+    let Some(method) = updater.method.clone() else {
+        return;
+    };
+    if updater.checking || matches!(method, Method::Off(_)) {
+        return;
+    }
+    updater.checking = true;
+    // An offer stays visible while a later check runs.
+    if updater.status.menu_offer().is_none() {
+        updater.set_status(Status::Checking);
+    }
+    let updates_dir = updater.updates_dir.clone();
+    let staged = updater.staged.clone();
+    root.spawn(
+        "update-check",
+        move || super::check(&method, &updates_dir, staged.as_ref()),
+        |root, result, _| finish_check(root, result),
+    );
+}
+
+fn finish_check(root: &mut Root, result: color_eyre::Result<Outcome>) {
+    root.updater.checking = false;
+    match result {
+        Ok(Outcome::UpToDate) => {
+            // The channel went back to the running version.
+            if let Some(staged) = root.updater.staged.take() {
+                root.background("update-discard", move || install::discard(&staged));
+            }
+            root.updater.set_status(Status::UpToDate {
+                checked: jiff::Zoned::now().strftime("%H:%M").to_string(),
+            });
+        }
+        Ok(Outcome::Ready(staged)) => {
+            if root.updater.staged.as_ref() != Some(&staged) {
+                // A newer release replaces the one that was waiting.
+                let keep = staged.update.parent().map(PathBuf::from);
+                let installed = staged.installed.clone();
+                root.background("update-sweep", move || {
+                    install::remove_beside(&installed, keep.as_deref())
+                });
+            }
+            root.updater.set_status(Status::Ready {
+                version: staged.version.clone(),
+            });
+            root.updater.staged = Some(staged);
+        }
+        Ok(Outcome::Download { version, url }) => {
+            root.updater.set_status(Status::Download { version, url });
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "update check failed");
+            if root.updater.status.menu_offer().is_none() {
+                root.updater.set_status(Status::Failed {
+                    error: short_error(&format!("{error:#}")),
+                });
+            }
+        }
+    }
+}
+
+/// Swaps in the waiting update and quits; a helper opens the new `ss.app`
+/// once this process has exited. If macOS refuses the swap, the release
+/// page is offered instead.
+pub fn restart_to_update(root: &mut Root, tx: &mut Tx) {
+    let Some(staged) = root.updater.staged.take() else {
+        return;
+    };
+    match install::restart_into(&staged) {
+        Ok(()) => {
+            tracing::info!(version = %staged.version, "restarting into the update");
+            crate::app::quit(root, tx);
+        }
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "could not install the update");
+            install::discard(&staged);
+            root.updater.set_status(Status::Download {
+                version: staged.version,
+                url: RELEASES_URL.to_owned(),
+            });
         }
     }
 }

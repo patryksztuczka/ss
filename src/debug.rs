@@ -414,12 +414,19 @@ pub fn record_screen(seconds: u64, out: &std::path::Path) -> Result<()> {
         kind: CaptureKind::Video,
         path: out.to_path_buf(),
     };
-    let finished = recorder.start(capture, |path| screencapture::record(path, display.bounds))?;
+    let (sender, finished) = std::sync::mpsc::channel();
+    recorder.start(
+        capture,
+        |path| screencapture::record(path, display.bounds),
+        move |finished| {
+            let _ = sender.send(finished);
+        },
+    )?;
     println!("recording {} for {seconds} s…", rect(display.bounds));
     std::thread::sleep(std::time::Duration::from_secs(seconds));
     let started = std::time::Instant::now();
     recorder.stop();
-    let finished = futures::executor::block_on(finished)?;
+    let finished = finished.recv()?;
     let bytes = fs::metadata(out)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
