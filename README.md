@@ -49,8 +49,8 @@ Both folders can be changed in Settings.
 
 ## Development
 
-Requires Rust stable (`~/.cargo/bin` on `PATH`) and the Xcode Command Line Tools; GPUI compiles
-its Metal shaders at runtime, so full Xcode isn't needed. Contributor rules are in
+Requires Rust stable (`~/.cargo/bin` on `PATH`) and the Xcode Command Line Tools; Rune ships its
+Metal shaders precompiled, so full Xcode isn't needed. Contributor rules are in
 [`AGENTS.md`](AGENTS.md). Releases (a tag plus a DMG) are described in
 [`docs/releasing.md`](docs/releasing.md).
 
@@ -86,7 +86,7 @@ development, the terminal running ss is the app that needs it.
 
 ## How it's built
 
-One Rust crate on [GPUI](https://www.gpui.rs) and AppKit. Pixels come from macOS's own
+One Rust crate on [Rune](https://github.com/anomalyco/rune) and AppKit. Pixels come from macOS's own
 `screencapture` binary, which gives the native selection UI and hardware-encoded recordings. OCR
 uses Apple Vision, the editor composites with tiny-skia, and global shortcuts are Carbon hot keys.
 ss started as an Electron app; that code was removed after commit `d2a487e`.

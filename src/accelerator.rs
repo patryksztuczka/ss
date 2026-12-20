@@ -256,9 +256,8 @@ const FUNCTION_KEY_CODES: [u16; 20] = [
     0x40, 0x4F, 0x50, 0x5A,
 ];
 
-/// GPUI reports Shift+digit/punctuation as the shifted character with
-/// `shift` cleared. Map it back to the physical US key, like `event.code`.
-#[allow(dead_code, reason = "used by the Settings shortcut recorder (M4)")]
+/// A key event without a physical key reports Shift+digit/punctuation as the
+/// shifted character. Map it back to the physical US key, like `event.code`.
 fn unshifted(key: &str) -> Option<&'static str> {
     Some(match key {
         "!" => "1",
@@ -286,12 +285,20 @@ fn unshifted(key: &str) -> Option<&'static str> {
     })
 }
 
+/// A key press as the shortcut recorder sees it: the key's name without
+/// Shift applied where known (`a`, `4`, `space`, `enter`, `f5`; a shifted
+/// character such as `$` also works) and the modifiers held.
+/// `windows::keys` builds one from a Rune key event.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keystroke {
+    pub key: String,
+    pub modifiers: Modifiers,
+}
+
 /// Port of `acceleratorFromEvent`: builds an accelerator from a key press.
 /// Returns `None` while only modifiers are held, and for bare keys other
 /// than function keys (they would hijack typing everywhere).
-#[cfg(target_os = "macos")]
-#[allow(dead_code, reason = "used by the Settings shortcut recorder (M4)")]
-pub fn accelerator_from_keystroke(keystroke: &gpui::Keystroke) -> Option<String> {
+pub fn accelerator_from_keystroke(keystroke: &Keystroke) -> Option<String> {
     let mut shift = keystroke.modifiers.shift;
     let raw = keystroke.key.as_str();
     let raw = match unshifted(raw) {
@@ -321,9 +328,9 @@ pub fn accelerator_from_keystroke(keystroke: &gpui::Keystroke) -> Option<String>
     let modifiers = &keystroke.modifiers;
     let held: Vec<&str> = [
         (modifiers.control, "Control"),
-        (modifiers.alt, "Alt"),
+        (modifiers.option, "Alt"),
         (shift, "Shift"),
-        (modifiers.platform, "Command"),
+        (modifiers.command, "Command"),
     ]
     .into_iter()
     .filter_map(|(down, name)| down.then_some(name))
@@ -340,7 +347,6 @@ pub fn accelerator_from_keystroke(keystroke: &gpui::Keystroke) -> Option<String>
 }
 
 /// `f1` … `f99` (`/^F\d{1,2}$/` on the physical key).
-#[allow(dead_code, reason = "used by the Settings shortcut recorder (M4)")]
 fn is_function_key_name(key: &str) -> bool {
     key.strip_prefix('f').is_some_and(|digits| {
         (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
@@ -528,10 +534,29 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod keystrokes {
         use super::*;
-        use gpui::Keystroke;
 
-        fn accelerator(keystroke: &str) -> Option<String> {
-            accelerator_from_keystroke(&Keystroke::parse(keystroke).unwrap())
+        /// `cmd-shift-a`: modifiers, then the key.
+        fn keystroke(text: &str) -> Keystroke {
+            let mut parts: Vec<&str> = text.split('-').collect();
+            let key = parts.pop().unwrap();
+            let mut modifiers = Modifiers::default();
+            for part in parts {
+                match part {
+                    "cmd" => modifiers.command = true,
+                    "ctrl" => modifiers.control = true,
+                    "alt" => modifiers.option = true,
+                    "shift" => modifiers.shift = true,
+                    other => panic!("unknown modifier {other}"),
+                }
+            }
+            Keystroke {
+                key: key.to_owned(),
+                modifiers,
+            }
+        }
+
+        fn accelerator(text: &str) -> Option<String> {
+            accelerator_from_keystroke(&keystroke(text))
         }
 
         #[test]
@@ -552,7 +577,7 @@ mod tests {
 
         #[test]
         fn shifted_characters_map_back_to_their_physical_key() {
-            // GPUI delivers ⇧⌘4 as "$" with shift cleared.
+            // Without a physical key, ⇧⌘4 arrives as "$".
             assert_eq!(accelerator("cmd-$").as_deref(), Some("Shift+Command+4"));
             assert_eq!(
                 accelerator("ctrl-alt-%").as_deref(),
@@ -573,7 +598,7 @@ mod tests {
 
         #[test]
         fn modifier_only_presses_produce_nothing() {
-            let mut keystroke = Keystroke::parse("cmd-a").unwrap();
+            let mut keystroke = keystroke("cmd-a");
             keystroke.key = "shift".into();
             assert_eq!(accelerator_from_keystroke(&keystroke), None);
             keystroke.key = String::new();
@@ -590,11 +615,10 @@ mod tests {
                         continue;
                     }
                     let parsed = parse(accelerator_text).unwrap();
-                    let mut keystroke = Keystroke::parse(&parsed.key_equivalent).unwrap();
-                    keystroke.modifiers.platform = parsed.modifiers.command;
-                    keystroke.modifiers.control = parsed.modifiers.control;
-                    keystroke.modifiers.alt = parsed.modifiers.option;
-                    keystroke.modifiers.shift = parsed.modifiers.shift;
+                    let keystroke = Keystroke {
+                        key: parsed.key_equivalent.clone(),
+                        modifiers: parsed.modifiers,
+                    };
                     let rebuilt = accelerator_from_keystroke(&keystroke).unwrap();
                     assert_eq!(parse(&rebuilt).unwrap(), parsed, "{accelerator_text}");
                     assert_eq!(

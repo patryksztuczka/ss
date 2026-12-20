@@ -1,21 +1,30 @@
 //! The editor's recent captures rail: a 96 pt column of thumbnails grouped
 //! by day, newest first. The traffic lights sit in its header.
+//!
+//! The history and its thumbnails are every editor's (`State::history`,
+//! `State::thumbs`): [`request_thumbnails`] decodes the missing ones off the
+//! UI thread, a few at a time ([`Decoding`]). A press goes to collage mode first (⌘-click picks), then
+//! navigates this window (`super::navigate`).
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gpui::{App, Div, FontWeight, ImageSource, RenderImage, Window, div, img, prelude::*, px, rgb};
+use rune::{Anim, El, Pixels, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
-use super::collage::Picks;
+use super::{Editor, collage_mode};
+use crate::app::Root;
 use crate::capture_store::{Capture, CaptureKind};
 use crate::desktop_ui::{
-    INK, INK_SOFT, MONO_FONT, MUTED, PANEL, STAGE, TEXT_2XS, WHITE, alpha, count_badge, line,
-    thumbnail_ring, titlebar,
+    INK, INK_SOFT, MEDIUM, MUTED, PANEL, PaneEdge, REGULAR, SEMIBOLD, STAGE, Symbol, TEXT_2XS,
+    WHITE, alpha, count_badge, rgb, side_pane, thumbnail_ring, titlebar, with_shadows,
 };
+use crate::thumbnail::Rgba;
 
 pub(super) const RAIL_WIDTH: f32 = 96.0;
+/// The scrolling list.
+pub(super) const LIST: &str = "rail-list";
 const ITEM_WIDTH: f32 = 80.0;
 const THUMB_WIDTH: f32 = 72.0;
 /// Thumbnails are decoded at 2× for Retina.
@@ -76,12 +85,11 @@ pub(super) fn rows(history: &[Capture], now: &jiff::Zoned) -> Vec<Row> {
     rows
 }
 
-/// A rail thumbnail, cached per window by capture id.
-#[derive(Clone)]
+/// A rail thumbnail, by capture id.
 pub(super) enum Thumb {
     Loading,
     Ready {
-        image: Arc<RenderImage>,
+        pixels: Pixels,
         width: u32,
         height: u32,
         /// Recordings only.
@@ -90,14 +98,22 @@ pub(super) enum Thumb {
     Failed,
 }
 
+/// A thumbnail decoded off the UI thread; `None` when there is none.
+type Decoded = Option<(Rgba, Option<Duration>)>;
+
 /// Decodes a capture's rail thumbnail: the PNG, or a recording's poster and
-/// length. Blocking; run on the background executor.
-pub(super) fn load(capture: &Capture) -> Thumb {
+/// length. Blocking.
+fn decode(capture: &Capture) -> Decoded {
     let result = match capture.kind {
         CaptureKind::Image => std::fs::read(&capture.path)
             .map_err(color_eyre::Report::from)
             .and_then(|png| crate::thumbnail::from_png(&png, THUMB_PIXELS))
             .map(|image| (image, None)),
+        // A recording that was moved or deleted has no poster: QuickLook is
+        // not asked, as it takes its time to say so.
+        CaptureKind::Video if !capture.path.exists() => {
+            Err(color_eyre::eyre::eyre!("the recording is gone"))
+        }
         CaptureKind::Video => {
             crate::thumbnail::video_poster(&capture.path, THUMB_PIXELS).map(|poster| {
                 let duration = crate::thumbnail::movie_duration(&capture.path)
@@ -112,16 +128,25 @@ pub(super) fn load(capture: &Capture) -> Thumb {
             // Very wide or tall captures are clamped, so crop them to the box.
             let height = thumb_height(image.width(), image.height());
             let image = crate::thumbnail::crop_to_aspect(&image, THUMB_WIDTH, height);
-            Thumb::Ready {
-                width: image.width(),
-                height: image.height(),
-                image: crate::thumbnail::render_image(image),
-                duration,
-            }
+            Some((Rgba::from(image), duration))
         }
         Err(error) => {
             tracing::debug!(id = %capture.id, %error, "no rail thumbnail");
-            Thumb::Failed
+            None
+        }
+    }
+}
+
+impl From<Decoded> for Thumb {
+    fn from(decoded: Decoded) -> Self {
+        match decoded {
+            Some((image, duration)) => Self::Ready {
+                pixels: Pixels::from_shared(image.width, image.height, image.pixels),
+                width: image.width,
+                height: image.height,
+                duration,
+            },
+            None => Self::Failed,
         }
     }
 }
@@ -131,201 +156,268 @@ pub(super) fn thumb_height(width: u32, height: u32) -> f32 {
     (THUMB_WIDTH * height as f32 / width.max(1) as f32).clamp(THUMB_MIN_HEIGHT, THUMB_MAX_HEIGHT)
 }
 
-/// A click on a thumbnail; the flag is whether ⌘ was held.
-pub(super) type Pick = Rc<dyn Fn(&Capture, bool, &mut Window, &mut App)>;
+/// How many thumbnails are decoded at once. A full history is 60 captures
+/// and each decode holds a whole image, so they take turns.
+const DECODING_AT_ONCE: usize = 4;
 
-/// The rail. `picks` are the captures this window shows, ringed and, in a
-/// collage, numbered in pick order; `pick` runs on click.
-pub(super) fn render(
-    rows: &[Row],
-    thumbs: &HashMap<String, Thumb>,
-    picks: &Picks,
-    pick: Pick,
-) -> Div {
-    let mut first_group = true;
-    let children = rows.iter().enumerate().map(|(index, row)| match row {
-        Row::Group(label) => {
-            let first = std::mem::replace(&mut first_group, false);
-            div()
-                .w_full()
-                .px_1()
-                .pt(px(if first { 2.0 } else { 8.0 }))
-                .pb(px(2.0))
-                .text_size(px(TEXT_2XS))
-                .line_height(px(16.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(MUTED))
-                .child(label.to_uppercase())
-                .into_any_element()
+/// The thumbnails still to decode, newest first, and how many are being
+/// decoded now.
+#[derive(Default)]
+pub(super) struct Decoding {
+    waiting: VecDeque<Capture>,
+    running: Arc<AtomicUsize>,
+}
+
+impl Decoding {
+    /// The last editor closed: nothing waits for a thumbnail any more.
+    pub(super) fn clear(&mut self) {
+        self.waiting.clear();
+    }
+}
+
+/// One decode's turn, given back when its job ends, however it ends.
+struct Turn(Arc<AtomicUsize>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Starts waiting decodes while there are turns for them.
+fn decode_waiting(root: &mut Root) {
+    loop {
+        let state = &mut root.windows.editor;
+        if state.decoding.running.load(Ordering::Relaxed) >= DECODING_AT_ONCE {
+            return;
         }
-        Row::Item { capture, time } => item(
-            index,
-            capture,
-            time,
-            thumbs.get(&capture.id),
-            picks.contains(&capture.id),
-            picks.badge(&capture.id),
-            &pick,
-        )
-        .into_any_element(),
-    });
-    div()
-        .w(px(RAIL_WIDTH))
-        .h_full()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .border_r_1()
-        .border_color(line())
-        .bg(rgb(PANEL))
-        .debug_selector(|| "rail".into())
+        let Some(capture) = state.decoding.waiting.pop_front() else {
+            return;
+        };
+        if !matches!(state.thumbs.get(&capture.id), Some(Thumb::Loading)) {
+            // Its capture left the rail while it waited.
+            continue;
+        }
+        state.decoding.running.fetch_add(1, Ordering::Relaxed);
+        let turn = Turn(state.decoding.running.clone());
+        let id = capture.id.clone();
+        root.spawn(
+            "editor-rail-thumbnail",
+            move || decode(&capture),
+            move |root, decoded, _| {
+                drop(turn);
+                // Only a capture still in the rail is waiting for it.
+                if let Some(thumb) = root.windows.editor.thumbs.get_mut(&id) {
+                    *thumb = Thumb::from(decoded);
+                }
+                decode_waiting(root);
+            },
+        );
+    }
+}
+
+/// Decodes the thumbnails the rail has not asked for yet and forgets those
+/// of captures no longer in the history. `blocking` decodes here, for
+/// `ss preview`'s headless pictures.
+pub(super) fn request_thumbnails(root: &mut Root, blocking: bool) {
+    let state = &mut root.windows.editor;
+    let history = &state.history;
+    state
+        .thumbs
+        .retain(|id, _| history.iter().any(|capture| capture.id == *id));
+    let missing: Vec<Capture> = history
+        .iter()
+        .filter(|capture| !state.thumbs.contains_key(&capture.id))
+        .cloned()
+        .collect();
+    for capture in missing {
+        if blocking {
+            let thumb = Thumb::from(decode(&capture));
+            root.windows.editor.thumbs.insert(capture.id, thumb);
+            continue;
+        }
+        let state = &mut root.windows.editor;
+        state.thumbs.insert(capture.id.clone(), Thumb::Loading);
+        state.decoding.waiting.push_back(capture);
+    }
+    decode_waiting(root);
+}
+
+/// The rail of `editor`'s window: the captures it shows are ringed and, in a
+/// collage, numbered in pick order.
+pub(super) fn view(root: &Root, editor: &Editor) -> El {
+    let state = &root.windows.editor;
+    let mut first_group = true;
+    let children = rows(&state.history, &jiff::Zoned::now())
+        .into_iter()
+        .map(|line| match line {
+            Row::Group(title) => {
+                let first = std::mem::replace(&mut first_group, false);
+                el().key(format!("rail-group-{title}"))
+                    .w_full()
+                    .px(4.0)
+                    .pt(if first { 2.0 } else { 8.0 })
+                    .pb(2.0)
+                    .child(
+                        text(title.to_uppercase())
+                            .font(TextStyle::new(TEXT_2XS, SEMIBOLD).lh(16.0))
+                            .color(rgb(MUTED)),
+                    )
+            }
+            Row::Item { capture, time } => item(
+                &capture,
+                time,
+                state.thumbs.get(&capture.id),
+                editor.picks.contains(&capture.id),
+                editor.picks.badge(&capture.id),
+            ),
+        });
+    side_pane(RAIL_WIDTH, PaneEdge::Right)
+        .key("rail")
         .child(titlebar(None))
         .child(
-            div()
-                .id("rail-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
+            col()
+                .key(LIST)
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .items_center()
-                .gap(px(6.0))
-                .px_2()
-                .pb_3()
+                .gap(6.0)
+                .px(8.0)
+                .pb(12.0)
                 .children(children),
         )
 }
 
 fn item(
-    index: usize,
     capture: &Capture,
-    time: &str,
+    time: String,
     thumb: Option<&Thumb>,
     selected: bool,
     badge: Option<usize>,
-    pick: &Pick,
-) -> impl IntoElement {
-    let id = capture.id.clone();
-    let (image, height, duration) = match thumb {
+) -> El {
+    let (pixels, height, duration) = match thumb {
         Some(Thumb::Ready {
-            image,
+            pixels,
             width,
             height,
             duration,
-        }) => (
-            Some(image.clone()),
-            thumb_height(*width, *height),
-            *duration,
-        ),
+        }) => (Some(pixels), thumb_height(*width, *height), *duration),
         _ => (None, PLACEHOLDER_HEIGHT, None),
     };
-    let video = capture.kind == CaptureKind::Video;
-    let thumbnail = div()
-        .relative()
-        .w(px(THUMB_WIDTH))
-        .h(px(height))
-        .flex_none()
-        .rounded(px(THUMB_RADIUS))
-        .bg(rgb(STAGE))
-        .shadow(thumbnail_ring(selected, PANEL))
-        .when(selected, |thumbnail| {
-            thumbnail.debug_selector(|| "rail-selected".into())
+    let thumbnail = with_shadows(
+        el().key(if selected { "rail-selected" } else { "thumb" })
+            .size(THUMB_WIDTH, height)
+            .radius(THUMB_RADIUS)
+            .fill(rgb(STAGE)),
+        thumbnail_ring(selected, PANEL),
+    );
+    let thumbnail = match pixels {
+        Some(pixels) => thumbnail.child(
+            el().key("image")
+                .w_full()
+                .h_full()
+                .radius(THUMB_RADIUS)
+                .pixels(pixels),
+        ),
+        None => thumbnail,
+    };
+    let thumbnail = if capture.kind == CaptureKind::Video {
+        recording_marks(thumbnail, duration)
+    } else {
+        thumbnail
+    };
+    let caption = text(time)
+        .font(TextStyle::new(TEXT_2XS, MEDIUM).lh(14.0))
+        .color(rgb(if selected { INK } else { MUTED }))
+        .a11y_hidden();
+    let pressed = capture.clone();
+    let item = col()
+        .key(format!("rail-item-{}", capture.id))
+        .role("button")
+        .label(match capture.kind {
+            CaptureKind::Image => "Screenshot",
+            CaptureKind::Video => "Recording",
         })
-        .when_some(image, |thumbnail, image| {
-            thumbnail.child(
-                img(ImageSource::Render(image))
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Fill)
-                    .rounded(px(THUMB_RADIUS)),
-            )
-        })
-        .when(video, |thumbnail| {
-            thumbnail
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .size(px(20.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(alpha(0x000000, 0.55))
-                                .child(
-                                    gpui_symbols::Icon::new("play.fill")
-                                        .size(px(8.0))
-                                        .color(rgb(WHITE)),
-                                ),
-                        ),
-                )
-                .when_some(duration, |thumbnail, duration| {
-                    thumbnail.child(
-                        div()
-                            .absolute()
-                            .right(px(4.0))
-                            .bottom(px(4.0))
-                            .h(px(14.0))
-                            .px_1()
-                            .flex()
-                            .items_center()
-                            .rounded(px(4.0))
-                            .bg(alpha(0x000000, 0.6))
-                            .font_family(MONO_FONT)
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
-                            .text_color(rgb(WHITE))
-                            .child(crate::tray::format_elapsed(duration)),
-                    )
-                })
-        });
-    let pick = pick.clone();
-    let capture = capture.clone();
-    div()
-        .id(("rail-item", index))
-        .debug_selector(move || format!("rail-item-{id}"))
-        .group("rail-item")
-        .relative()
-        .w(px(ITEM_WIDTH))
-        .flex_none()
-        .flex()
-        .flex_col()
+        .checked(selected)
+        .w(ITEM_WIDTH)
         .items_center()
-        .gap(px(5.0))
-        .px_1()
-        .pt(px(5.0))
-        .pb_1()
-        .rounded(px(10.0))
-        .when(!selected, |item| {
-            item.hover(|item| item.bg(alpha(0x000000, 0.05)))
-        })
-        .on_click(move |event, window, cx| pick(&capture, event.modifiers().platform, window, cx))
-        .child(thumbnail)
-        .child(
-            div()
-                .text_size(px(TEXT_2XS))
-                .line_height(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(if selected { INK } else { MUTED }))
-                .when(!selected, |label| {
-                    label.group_hover("rail-item", |label| label.text_color(rgb(INK_SOFT)))
-                })
-                .child(time.to_string()),
-        )
-        .when_some(badge, |item, badge| {
-            item.child(
-                div()
-                    .absolute()
-                    .top(px(-1.0))
-                    .right(px(-1.0))
-                    .debug_selector(move || format!("rail-badge-{badge}"))
-                    .child(count_badge(badge, PANEL)),
+        .gap(5.0)
+        .px(4.0)
+        .pt(5.0)
+        .pb(4.0)
+        .radius(10.0)
+        .on_press(move |root: &mut Root, tx: &mut Tx| press(root, &pressed, tx));
+    let item = if selected {
+        item.child(thumbnail).child(caption)
+    } else {
+        item.hover_fill(alpha(0x000000, 0.05))
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .hover_group()
+            .child(thumbnail)
+            .child(
+                caption
+                    .group_color(rgb(INK_SOFT))
+                    .group_motion(Anim::INSTANT, Anim::INSTANT),
             )
-        })
+    };
+    match badge {
+        Some(badge) => item.child(
+            el().key(format!("rail-badge-{badge}"))
+                .pin(None, Some(-1.0), Some(-1.0), None)
+                .child(count_badge(badge, PANEL)),
+        ),
+        None => item,
+    }
+}
+
+/// A recording's play disc and, when known, its length.
+fn recording_marks(thumbnail: El, duration: Option<Duration>) -> El {
+    let play = el()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el().size(20.0, 20.0)
+                .center()
+                .radius(crate::desktop_ui::RADIUS_FULL)
+                .fill(alpha(0x000000, 0.55))
+                .child(Symbol::new("play.fill").size(8.0).color(rgb(WHITE)).el()),
+        );
+    let thumbnail = thumbnail.child(play);
+    match duration {
+        Some(duration) => thumbnail.child(
+            row()
+                .key("duration")
+                .pin(None, None, Some(4.0), Some(4.0))
+                .h(14.0)
+                .px(4.0)
+                .items_center()
+                .radius(4.0)
+                .fill(alpha(0x000000, 0.6))
+                .child(
+                    text(crate::tray::format_elapsed(duration))
+                        .font(TextStyle::new(9.0, REGULAR).lh(12.0).mono())
+                        .color(rgb(WHITE)),
+                ),
+        ),
+        None => thumbnail,
+    }
+}
+
+/// A press on a thumbnail: collage mode's with ⌘, otherwise the window goes
+/// to that capture.
+fn press(root: &mut Root, capture: &Capture, tx: &mut Tx) {
+    let mods = tx.mods();
+    if collage_mode::rail_pressed(root, capture, mods, tx) {
+        return;
+    }
+    if mods.cmd {
+        // ⌘-click picks for a collage and never navigates.
+        return;
+    }
+    super::navigate(root, capture, tx);
 }
 
 #[cfg(test)]

@@ -39,7 +39,7 @@ pub struct Display {
     pub bounds: Rect,
     /// Bounds minus the menu bar and Dock.
     pub work_area: Rect,
-    /// The CGDirectDisplayID, which is also GPUI's `DisplayId`.
+    /// The CGDirectDisplayID.
     pub number: u32,
 }
 

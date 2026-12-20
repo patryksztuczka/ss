@@ -541,7 +541,7 @@ pub fn export_png(source: &Source, style: &EditorStyle, inset_color: [u8; 3]) ->
         .map_err(|error| eyre!("cannot encode PNG: {error}"))
 }
 
-/// The on-screen raster, unpremultiplied for GPUI.
+/// The on-screen raster, unpremultiplied (what the UI draws).
 pub fn render_preview(
     source: &Source,
     style: &EditorStyle,

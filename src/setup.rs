@@ -1,16 +1,15 @@
 //! What Settings and the setup guide do to the system (the old `setup:*`
-//! IPC channels). Windows talk to a [`SetupBackend`] global so tests and
-//! previews can substitute one that never touches macOS.
+//! IPC channels). Windows call the functions here; the blocking parts run
+//! off the UI thread on `Root`'s [`SetupBackend`], which tests and previews
+//! replace with one that never touches macOS.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use gpui::{App, AppContext, Global, Task};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
+use rune::Tx;
 
-use crate::hotkeys::Hotkeys;
-use crate::settings::model::SettingsModel;
+use crate::app::Root;
 use crate::settings::{Settings, SettingsPatch, ShortcutAction, ShortcutPreset, Shortcuts};
 use crate::system::{self, ScreenAccess, SetupState};
 
@@ -20,106 +19,157 @@ pub struct PresetOutcome {
     pub failed: Vec<ShortcutAction>,
 }
 
-pub trait SetupBackend {
-    fn state(&self, cx: &mut App) -> Task<SetupState>;
-    /// Prompts for Screen Recording (first time only), opens System Settings
-    /// if still denied, then reports the new state.
-    fn request_screen_access(&self, cx: &mut App) -> Task<SetupState>;
-    /// Hands ⇧⌘3/4/5 to ss ("system") or back to macOS ("alongside"), saves
-    /// the preset's shortcuts and registers them.
-    fn apply_preset(
-        &self,
-        preset: ShortcutPreset,
-        cx: &mut App,
-    ) -> Task<Result<PresetOutcome, String>>;
-    fn set_launch_at_login(&self, enabled: bool, cx: &mut App) -> Task<SetupState>;
-    fn open_login_items(&self, cx: &mut App);
-}
-
-#[derive(Clone)]
-pub struct Setup(Rc<dyn SetupBackend>);
-
-impl Global for Setup {}
-
-impl Setup {
-    pub fn install(backend: impl SetupBackend + 'static, cx: &mut App) {
-        cx.set_global(Self(Rc::new(backend)));
-    }
-
-    pub fn global(cx: &App) -> Rc<dyn SetupBackend> {
-        cx.global::<Self>().0.clone()
+/// The system side. Every method but `open_screen_recording_settings` may
+/// block (child processes, plists) and is called off the UI thread.
+pub trait SetupBackend: Send + Sync {
+    fn state(&self) -> SetupState;
+    /// Prompts for Screen Recording (first time only).
+    fn request_screen_access(&self) -> ScreenAccess;
+    /// System Settings at Screen Recording, after a denied request. UI thread.
+    fn open_screen_recording_settings(&self);
+    /// Hands ⇧⌘3/4/5 back to macOS (`true`) or takes them from it.
+    fn set_screenshot_shortcuts(&self, enabled: bool) -> Result<(), String>;
+    fn set_launch_at_login(&self, enabled: bool);
+    fn open_login_items(&self);
+    /// The shortcuts a preset reports as failed, given those that did not
+    /// register.
+    fn preset_failures(&self, unregistered: Vec<ShortcutAction>) -> Vec<ShortcutAction> {
+        unregistered
     }
 }
 
-/// The real backend.
-pub struct SystemSetup;
+/// The setup state as a window shows it. Blank until the first probe
+/// answers; that answer waits for the window's `poll` to [`Shown::land`] it,
+/// so the window's body can make an entrance. Later answers show at once.
+#[derive(Default)]
+pub struct Shown {
+    state: Option<SetupState>,
+    arrived: Option<SetupState>,
+}
 
-impl SetupBackend for SystemSetup {
-    fn state(&self, cx: &mut App) -> Task<SetupState> {
-        cx.background_spawn(async { system::setup_state() })
+impl Shown {
+    /// What a preview shows from its first frame.
+    pub fn now(state: SetupState) -> Self {
+        Self {
+            state: Some(state),
+            arrived: None,
+        }
     }
 
-    fn request_screen_access(&self, cx: &mut App) -> Task<SetupState> {
-        let request = cx.background_spawn(async { system::request_screen_access() });
-        cx.spawn(async move |cx| {
-            if request.await == ScreenAccess::Denied {
-                let _ = cx.update(|_| open_url(system::SCREEN_RECORDING_SETTINGS));
+    /// `None` until the first answer has landed.
+    pub fn get(&self) -> Option<&SetupState> {
+        self.state.as_ref()
+    }
+
+    /// Takes a probe's answer: what [`state`] and the others hand `then`.
+    pub fn set(&mut self, state: SetupState) {
+        if self.state.is_none() {
+            self.arrived = Some(state);
+        } else {
+            self.state = Some(state);
+        }
+    }
+
+    /// Shows the first answer. `true` when it did: the window's `poll` then
+    /// calls `tx.animated()`.
+    pub fn land(&mut self) -> bool {
+        match self.arrived.take() {
+            Some(state) => {
+                self.state = Some(state);
+                true
             }
-            cx.background_spawn(async { system::setup_state() }).await
-        })
+            None => false,
+        }
     }
+}
 
-    fn apply_preset(
-        &self,
-        preset: ShortcutPreset,
-        cx: &mut App,
-    ) -> Task<Result<PresetOutcome, String>> {
-        // macOS must release ⇧⌘3/4/5 before ss can claim them, and get them back otherwise.
-        let enabled = preset == ShortcutPreset::Alongside;
-        let toggle = cx.background_spawn(async move { system::set_screenshot_shortcuts(enabled) });
-        cx.spawn(async move |cx| {
-            toggle.await.map_err(|error| error.to_string())?;
-            cx.update(|cx| save_preset(preset, cx))
-                .map_err(|error| error.to_string())
-        })
-    }
+/// The current setup state.
+pub fn state(root: &Root, then: impl FnOnce(&mut Root, SetupState, &mut Tx) + Send + 'static) {
+    let backend = root.setup.clone();
+    root.spawn("setup-state", move || backend.state(), then);
+}
 
-    fn set_launch_at_login(&self, enabled: bool, cx: &mut App) -> Task<SetupState> {
-        cx.background_spawn(async move {
-            if system::is_bundled()
-                && let Err(error) = crate::login_item::set_enabled(enabled)
-            {
-                tracing::warn!(%error, enabled, "could not change launch at login");
+/// Prompts for Screen Recording (first time only), opens System Settings if
+/// still denied, then reports the new state.
+pub fn request_screen_access(
+    root: &Root,
+    then: impl FnOnce(&mut Root, SetupState, &mut Tx) + Send + 'static,
+) {
+    let backend = root.setup.clone();
+    root.spawn(
+        "screen-access",
+        move || backend.request_screen_access(),
+        move |root, access, _| {
+            if access == ScreenAccess::Denied {
+                root.setup.open_screen_recording_settings();
             }
-            system::setup_state()
-        })
-    }
+            state(root, then);
+        },
+    );
+}
 
-    fn open_login_items(&self, cx: &mut App) {
-        cx.background_spawn(async { crate::login_item::open_settings() })
-            .detach();
-    }
+/// Hands ⇧⌘3/4/5 to ss ("system") or back to macOS ("alongside"), saves the
+/// preset's shortcuts and registers them.
+pub fn apply_preset(
+    root: &Root,
+    preset: ShortcutPreset,
+    then: impl FnOnce(&mut Root, Result<PresetOutcome, String>, &mut Tx) + Send + 'static,
+) {
+    // macOS must release ⇧⌘3/4/5 before ss can claim them, and get them back otherwise.
+    let enabled = preset == ShortcutPreset::Alongside;
+    let backend = root.setup.clone();
+    root.spawn(
+        "shortcut-preset",
+        move || backend.set_screenshot_shortcuts(enabled),
+        move |root, toggled, tx| {
+            let outcome = toggled.map(|()| save_preset(root, preset));
+            then(root, outcome, tx);
+        },
+    );
+}
+
+pub fn set_launch_at_login(
+    root: &Root,
+    enabled: bool,
+    then: impl FnOnce(&mut Root, SetupState, &mut Tx) + Send + 'static,
+) {
+    let backend = root.setup.clone();
+    root.spawn(
+        "launch-at-login",
+        move || {
+            backend.set_launch_at_login(enabled);
+            backend.state()
+        },
+        then,
+    );
+}
+
+pub fn open_login_items(root: &Root) {
+    let backend = root.setup.clone();
+    root.spawn(
+        "login-items",
+        move || backend.open_login_items(),
+        |_, (), _| {},
+    );
 }
 
 /// Saves `shortcuts` and registers them. Returns the actions that failed.
-pub fn save_shortcuts(shortcuts: Shortcuts, cx: &mut App) -> Vec<ShortcutAction> {
-    let settings = SettingsModel::global(cx);
-    let result = settings.update(cx, |model, cx| {
-        model.update(
-            SettingsPatch {
-                shortcuts: Some(shortcuts.clone()),
-                ..SettingsPatch::default()
-            },
-            cx,
-        )
+/// Saving the shortcuts already in use registers them again, so it is also
+/// how a shortcut that failed is tried once more.
+pub fn save_shortcuts(root: &mut Root, shortcuts: Shortcuts) -> Vec<ShortcutAction> {
+    let unchanged = root.settings().shortcuts == shortcuts;
+    let result = root.update_settings(SettingsPatch {
+        shortcuts: Some(shortcuts),
+        ..SettingsPatch::default()
     });
     if let Err(error) = result {
         tracing::error!(%error, "could not save shortcuts");
     }
-    match cx.try_global::<Hotkeys>() {
-        Some(_) => cx.global_mut::<Hotkeys>().apply(&shortcuts),
-        None => Vec::new(),
+    if unchanged {
+        // `update_settings` only registers what changed.
+        return root.register_shortcuts();
     }
+    root.failed_shortcuts()
 }
 
 /// Presets have no window-capture key, so one the user recorded is kept.
@@ -130,40 +180,70 @@ fn preset_shortcuts(preset: ShortcutPreset, current: &Shortcuts) -> Shortcuts {
     }
 }
 
-fn save_preset(preset: ShortcutPreset, cx: &mut App) -> PresetOutcome {
-    let current = &SettingsModel::global(cx).read(cx).settings().shortcuts;
-    let shortcuts = preset_shortcuts(preset, current);
-    let failed = save_shortcuts(shortcuts, cx);
+fn save_preset(root: &mut Root, preset: ShortcutPreset) -> PresetOutcome {
+    let shortcuts = preset_shortcuts(preset, &root.settings().shortcuts);
+    let unregistered = save_shortcuts(root, shortcuts);
     PresetOutcome {
-        settings: SettingsModel::global(cx).read(cx).settings().clone(),
-        failed,
+        settings: root.settings().clone(),
+        failed: root.setup.preset_failures(unregistered),
     }
 }
 
 /// Releases global shortcuts while Settings records a new one.
-pub fn pause_hotkeys(paused: bool, cx: &mut App) {
-    if cx.has_global::<Hotkeys>() {
-        cx.global_mut::<Hotkeys>().pause(paused);
-    }
+pub fn pause_hotkeys(root: &mut Root, paused: bool) {
+    root.pause_hotkeys(paused);
 }
 
-fn open_url(url: &str) {
-    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
-        NSWorkspace::sharedWorkspace().openURL(&url);
+/// The real backend.
+pub struct SystemSetup;
+
+impl SetupBackend for SystemSetup {
+    fn state(&self) -> SetupState {
+        system::setup_state()
+    }
+
+    fn request_screen_access(&self) -> ScreenAccess {
+        system::request_screen_access()
+    }
+
+    fn open_screen_recording_settings(&self) {
+        if let Some(url) =
+            NSURL::URLWithString(&NSString::from_str(system::SCREEN_RECORDING_SETTINGS))
+        {
+            NSWorkspace::sharedWorkspace().openURL(&url);
+        }
+    }
+
+    fn set_screenshot_shortcuts(&self, enabled: bool) -> Result<(), String> {
+        system::set_screenshot_shortcuts(enabled)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_launch_at_login(&self, enabled: bool) {
+        if system::is_bundled()
+            && let Err(error) = crate::login_item::set_enabled(enabled)
+        {
+            tracing::warn!(%error, enabled, "could not change launch at login");
+        }
+    }
+
+    fn open_login_items(&self) {
+        crate::login_item::open_settings();
     }
 }
 
 /// A backend for tests and `ss preview`: fixed state, no system changes.
 /// Presets are saved to settings and report `failed`.
 pub struct FakeSetup {
-    pub state: RefCell<SetupState>,
+    state: Mutex<SetupState>,
     pub failed: Vec<ShortcutAction>,
 }
 
 impl FakeSetup {
     pub fn new(screen_access: ScreenAccess) -> Self {
         Self {
-            state: RefCell::new(SetupState {
+            state: Mutex::new(SetupState {
                 screen_access,
                 system_screenshot_shortcuts: true,
                 launch_at_login: system::LaunchAtLogin::default(),
@@ -172,42 +252,57 @@ impl FakeSetup {
             failed: Vec::new(),
         }
     }
+
+    /// Changes what the fake reports from now on.
+    #[cfg(test)]
+    pub fn set(&self, change: impl FnOnce(&mut SetupState)) {
+        change(&mut self.lock());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SetupState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl SetupBackend for FakeSetup {
-    fn state(&self, _: &mut App) -> Task<SetupState> {
-        Task::ready(self.state.borrow().clone())
+    fn state(&self) -> SetupState {
+        self.lock().clone()
     }
 
-    fn request_screen_access(&self, _: &mut App) -> Task<SetupState> {
-        Task::ready(self.state.borrow().clone())
+    fn request_screen_access(&self) -> ScreenAccess {
+        self.lock().screen_access
     }
 
-    fn apply_preset(
-        &self,
-        preset: ShortcutPreset,
-        cx: &mut App,
-    ) -> Task<Result<PresetOutcome, String>> {
-        self.state.borrow_mut().system_screenshot_shortcuts = preset == ShortcutPreset::Alongside;
-        let mut outcome = save_preset(preset, cx);
-        outcome.failed = self.failed.clone();
-        Task::ready(Ok(outcome))
+    fn open_screen_recording_settings(&self) {}
+
+    fn set_screenshot_shortcuts(&self, enabled: bool) -> Result<(), String> {
+        self.lock().system_screenshot_shortcuts = enabled;
+        Ok(())
     }
 
-    fn set_launch_at_login(&self, enabled: bool, _: &mut App) -> Task<SetupState> {
-        let mut state = self.state.borrow_mut();
+    fn set_launch_at_login(&self, enabled: bool) {
+        let mut state = self.lock();
         if state.launch_at_login.available {
             state.launch_at_login.enabled = enabled;
         }
-        Task::ready(state.clone())
     }
 
-    fn open_login_items(&self, _: &mut App) {}
+    fn open_login_items(&self) {}
+
+    fn preset_failures(&self, _: Vec<ShortcutAction>) -> Vec<ShortcutAction> {
+        self.failed.clone()
+    }
 }
+
+/// What `Root` holds.
+pub type Setup = Arc<dyn SetupBackend>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test::{self, settle};
 
     #[test]
     fn presets_keep_a_recorded_window_shortcut() {
@@ -222,5 +317,49 @@ mod tests {
                 ..ShortcutPreset::System.shortcuts()
             }
         );
+    }
+
+    #[test]
+    fn a_preset_is_saved_and_reports_the_fake_failures() {
+        let mut fake = FakeSetup::new(ScreenAccess::Granted);
+        fake.failed = vec![ShortcutAction::CaptureScreen];
+        let fake = Arc::new(fake);
+        let mut fixture = test::Fixture::new();
+        fixture.setup = fake.clone();
+        let mut runtime = fixture.runtime();
+
+        runtime.update(|root, _| {
+            apply_preset(root, ShortcutPreset::System, |root, outcome, _| {
+                root.test_notes
+                    .push(format!("{:?}", outcome.unwrap().failed));
+            });
+        });
+        settle(&mut runtime);
+
+        assert_eq!(runtime.state.test_notes, ["[CaptureScreen]"]);
+        assert_eq!(
+            runtime.state.settings().shortcuts,
+            ShortcutPreset::System.shortcuts()
+        );
+        // "system" takes ⇧⌘3/4/5 from macOS.
+        assert!(!fake.state().system_screenshot_shortcuts);
+        assert_eq!(
+            crate::settings::read(&runtime.state.paths.settings_file)
+                .settings
+                .shortcuts,
+            ShortcutPreset::System.shortcuts()
+        );
+    }
+
+    #[test]
+    fn a_denied_request_reports_the_state_afterwards() {
+        let mut runtime = test::Fixture::new().runtime();
+        runtime.update(|root, _| {
+            request_screen_access(root, |root, state, _| {
+                root.test_notes.push(state.screen_access.as_str().into());
+            });
+        });
+        settle(&mut runtime);
+        assert_eq!(runtime.state.test_notes, ["denied"]);
     }
 }

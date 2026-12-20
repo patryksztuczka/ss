@@ -1,23 +1,41 @@
-//! Preview thumbnails. Blocking; run on the background executor.
+//! Preview thumbnails. Blocking; run off the UI thread.
 
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
 use color_eyre::eyre::{Result, eyre};
-use gpui::RenderImage;
 use image::imageops::FilterType;
-use image::{Frame, ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbaImage};
 
 /// The preview card is 248 pt wide; thumbnails are 2× for Retina.
 pub const PREVIEW_THUMBNAIL_WIDTH: u32 = 496;
 /// Electron's drag icon width.
 pub const DRAG_ICON_WIDTH: u32 = 160;
 
-/// A decoded thumbnail ready for GPUI, plus a small PNG for the drag image.
+/// Decoded pixels a window can draw without copying: straight-alpha sRGB
+/// RGBA8, rows top first, as `rune::Pixels::from_shared` takes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<[u8]>,
+}
+
+impl From<RgbaImage> for Rgba {
+    fn from(image: RgbaImage) -> Self {
+        Self {
+            width: image.width(),
+            height: image.height(),
+            pixels: image.into_raw().into(),
+        }
+    }
+}
+
+/// A decoded thumbnail, plus a small PNG for the drag image.
 #[derive(Clone)]
 pub struct Thumbnail {
-    pub image: Arc<RenderImage>,
+    pub image: Rgba,
     pub drag_png: Arc<Vec<u8>>,
 }
 
@@ -41,7 +59,7 @@ pub fn scaled_height(source_width: u32, source_height: u32, width: u32) -> u32 {
 }
 
 /// A poster frame for a recording via QuickLook (`QLThumbnailGenerator`),
-/// `width` px wide. Blocking; run on the background executor.
+/// `width` px wide. Blocking; run off the UI thread.
 pub fn video_poster(path: &Path, width: u32) -> Result<RgbaImage> {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -111,7 +129,7 @@ pub fn video_poster(path: &Path, width: u32) -> Result<RgbaImage> {
 }
 
 /// A movie's length from its `moov/mvhd` header, without decoding it.
-/// Blocking; run on the background executor.
+/// Blocking; run off the UI thread.
 pub fn movie_duration(path: &Path) -> Result<std::time::Duration> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -183,9 +201,8 @@ fn mvhd_duration(moov: &[u8]) -> Option<std::time::Duration> {
     None
 }
 
-/// Centre-crops `image` to `width : height`. GPUI's `ObjectFit::Cover` paints
-/// past the element instead of clipping, so a thumbnail must already have its
-/// box's aspect.
+/// Centre-crops `image` to `width : height`, for a thumbnail drawn in a box
+/// of that aspect.
 pub fn crop_to_aspect(image: &RgbaImage, width: f32, height: f32) -> RgbaImage {
     let (source_width, source_height) = (image.width(), image.height());
     let aspect = f64::from(width) / f64::from(height);
@@ -218,17 +235,9 @@ pub fn for_preview(source: &RgbaImage) -> Result<Thumbnail> {
     let mut drag_png = Vec::new();
     drag.write_to(&mut Cursor::new(&mut drag_png), ImageFormat::Png)?;
     Ok(Thumbnail {
-        image: render_image(source.clone()),
+        image: source.clone().into(),
         drag_png: Arc::new(drag_png),
     })
-}
-
-/// GPUI wants BGRA frames.
-pub fn render_image(mut image: RgbaImage) -> Arc<RenderImage> {
-    for pixel in image.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Arc::new(RenderImage::new(vec![Frame::new(image)]))
 }
 
 #[cfg(test)]
@@ -314,6 +323,9 @@ mod tests {
         let thumbnail = from_png(&png, PREVIEW_THUMBNAIL_WIDTH).unwrap();
         assert_eq!(thumbnail.dimensions(), (496, 248));
         let preview = for_preview(&thumbnail).unwrap();
+        assert_eq!((preview.image.width, preview.image.height), (496, 248));
+        assert_eq!(preview.image.pixels.len(), 496 * 248 * 4);
+        assert_eq!(preview.image.pixels[..4], [255, 0, 0, 255]);
         assert_eq!(
             crate::capture_store::png_size(&preview.drag_png),
             Some((160, 80))

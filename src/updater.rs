@@ -12,8 +12,9 @@
 //! Only release builds check: a bundle signed with the release certificate.
 //! `cargo run` and ad-hoc `scripts/bundle.sh` builds never do.
 //!
-//! [`manifest`], [`install`] and this file are blocking and GPUI-free;
-//! [`model`] is the GPUI entity the tray and Settings observe.
+//! [`manifest`], [`install`] and this file are blocking and Rune-free;
+//! [`model`] is the updater's state in `Root`, which the tray and Settings
+//! show.
 
 pub mod install;
 pub mod manifest;

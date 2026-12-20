@@ -223,7 +223,7 @@ pub enum KeyCommand {
     Close,
 }
 
-/// GPUI key names: `1`–`6` choose, Escape closes.
+/// `1`–`6` choose, `escape` closes.
 pub fn key_command(key: &str) -> Option<KeyCommand> {
     if key == "escape" {
         return Some(KeyCommand::Close);
